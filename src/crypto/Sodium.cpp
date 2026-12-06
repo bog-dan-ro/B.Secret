@@ -71,6 +71,16 @@ bool argon2id(std::span<uint8_t> out, ByteView passphrase, std::span<const uint8
             == 0;
 }
 
+void hmacSha256(std::span<uint8_t, 32> out, ByteView key, ByteView data)
+{
+    ready();
+    crypto_auth_hmacsha256_state state;
+    crypto_auth_hmacsha256_init(&state, key.data(), key.size());
+    crypto_auth_hmacsha256_update(&state, data.data(), data.size());
+    crypto_auth_hmacsha256_final(&state, out.data());
+    sodium_memzero(&state, sizeof state);
+}
+
 void mac(std::span<uint8_t, kMacSize> out, ByteView data, Key key)
 {
     ready();

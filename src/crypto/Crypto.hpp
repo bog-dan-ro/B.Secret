@@ -38,6 +38,9 @@ void hkdf(std::span<uint8_t> out, ByteView ikm, ByteView salt, ByteView info);
 [[nodiscard]] bool argon2id(std::span<uint8_t> out, ByteView passphrase, std::span<const uint8_t, kSaltSize> salt,
                             uint32_t ops, uint32_t memKiB);
 
+// HMAC-SHA256 (RFC 2104) with a key of any length.
+void hmacSha256(std::span<uint8_t, 32> out, ByteView key, ByteView data);
+
 // BLAKE2b-256 keyed with a 32-byte key.
 void mac(std::span<uint8_t, kMacSize> out, ByteView data, Key key);
 

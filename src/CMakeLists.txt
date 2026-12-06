@@ -52,3 +52,14 @@ if(BSECRET_HAVE_TPM)
     add_library(bsecret_tpm STATIC custody/tpm/Tpm.cpp custody/tpm/Tpm.hpp)
     target_link_libraries(bsecret_tpm PUBLIC bsecret_vault PRIVATE PkgConfig::tss2)
 endif()
+
+# bsecret-core's request handling, unlock and prompt client; the executable comes with the broker.
+add_library(bsecret_core STATIC
+    core/Core.cpp core/Core.hpp
+    core/Prompter.cpp core/Prompter.hpp
+    core/Unlock.cpp core/Unlock.hpp)
+target_link_libraries(bsecret_core PUBLIC bsecret_custody bsecret_piv bsecret_proto bsecret_identity)
+if(BSECRET_HAVE_TPM)
+    target_link_libraries(bsecret_core PUBLIC bsecret_tpm)
+    target_compile_definitions(bsecret_core PRIVATE BSECRET_HAVE_TPM)
+endif()

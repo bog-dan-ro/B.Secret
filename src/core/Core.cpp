@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "Core.hpp"
+
+#include "identity/Identity.hpp"
+#include "vault/VaultFile.hpp"
+
+#include <algorithm>
+#include <unistd.h>
+
+namespace bsecret::core {
+
+namespace {
+
+template <typename... F>
+struct Overload : F...
+{
+    using F::operator()...;
+};
+
+bool sameBytes(ByteView a, ByteView b)
+{
+    return std::ranges::equal(a, b);
+}
+
+bool uniqueNames(const proto::Attributes &a)
+{
+    for (size_t i = 0; i < a.size(); ++i) {
+        for (size_t j = i + 1; j < a.size(); ++j) {
+            if (a[i].name == a[j].name)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool has(const std::vector<vault::Attribute> &in, std::string_view name, std::string_view value)
+{
+    return std::ranges::any_of(in, [&](const vault::Attribute &a) { return a.name == name && a.value == value; });
+}
+
+// Attribute names are unique (Store refuses duplicates), so equal sizes and inclusion mean equal sets.
+bool sameAttributes(const std::vector<vault::Attribute> &a, const std::vector<vault::Attribute> &b)
+{
+    return a.size() == b.size()
+            && std::ranges::all_of(a, [&](const vault::Attribute &x) { return has(b, x.name, x.value); });
+}
+
+proto::Attributes views(const std::vector<vault::Attribute> &in)
+{
+    proto::Attributes out;
+    for (const vault::Attribute &a : in)
+        out.push_back({ a.name, a.value });
+    return out;
+}
+
+} // namespace
+
+Core::Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, SecureBuffer reply,
+           SecureBuffer out)
+    : m_dir(std::move(dir)),
+      m_lock(std::move(lock)),
+      m_prompter(std::move(prompter)),
+      m_custodies(std::move(custodies)),
+      m_reply(std::move(reply)),
+      m_out(std::move(out))
+{
+}
+
+Result<std::unique_ptr<Core>> Core::open(const std::string &dir, std::unique_ptr<Prompter> prompter,
+                                         Custodies custodies)
+{
+    auto lock = vault::lockVault(dir);
+    if (!lock)
+        return std::unexpected(lock.error());
+    auto reply = secureArena().allocate(proto::kMaxMessage);
+    auto out = secureArena().allocate(proto::kHeaderSize + proto::kMaxMessage);
+    if (!reply || !out)
+        return fail(Errc::ArenaFull);
+    return std::unique_ptr<Core>(new Core(dir, std::move(*lock), std::move(prompter), std::move(custodies),
+                                          std::move(*reply), std::move(*out)));
+}
+
+Result<ByteView> Core::handleForward(ByteView forward)
+{
+    auto f = proto::decodeForward(forward);
+    if (!f)
+        return std::unexpected(f.error());
+    auto reply = handle(f->peer, f->message);
+    if (!reply)
+        return std::unexpected(reply.error());
+    auto back = proto::encodeBack(m_out.span(), { f->conn, *reply });
+    bsecret::wipe(m_reply.span());
+    return back;
+}
+
+void Core::wipeOutput()
+{
+    bsecret::wipe(m_out.span());
+}
+
+void Core::lock()
+{
+    const bool wasUnlocked = !locked();
+    m_master.reset();
+    m_vault = {};
+    m_grants.clear();
+    if (wasUnlocked)
+        m_prompter->note(true);
+}
+
+crypto::Key Core::master() const
+{
+    return m_master.span().first<crypto::kKeySize>();
+}
+
+Result<ByteView> Core::handle(const proto::Peer &peer, ByteView message)
+{
+    auto decoded = proto::decodeRequest(message);
+    if (!decoded) {
+        // The broker decodes before it forwards, so this is rare; answer if there is a header to answer.
+        Reader in(message);
+        const auto header = proto::wire::readHeader(in);
+        if (!header)
+            return std::unexpected(decoded.error());
+        return proto::encodeError(m_reply.span(), static_cast<proto::Op>(header->type), header->id, decoded.error());
+    }
+    const proto::Header &h = decoded->header;
+    const auto op = static_cast<proto::Op>(h.type);
+
+    // What the core can re-check of the broker's word (docs/protocols.md §2).
+    identity::PeerIdentity claimed;
+    claimed.exe = std::string(peer.exe);
+    const auto owner = identity::ownerId(claimed);
+    if (peer.uid != geteuid() || !owner || !sameBytes(*owner, peer.owner))
+        return proto::encodeError(m_reply.span(), op, h.id, { Errc::Policy });
+
+    auto reply = run(peer, h, decoded->request);
+    if (!reply)
+        return proto::encodeError(m_reply.span(), op, h.id, reply.error());
+    return reply;
+}
+
+Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, const proto::Request &request)
+{
+    if (std::holds_alternative<proto::StatusRequest>(request))
+        return status(h);
+    if (std::holds_alternative<proto::LockRequest>(request)) {
+        lock();
+        return proto::encodeReply(m_reply.span(), proto::Op::Lock, h.id, proto::EmptyReply{});
+    }
+    if (auto unlocked = unlock(); !unlocked)
+        return std::unexpected(unlocked.error());
+    return std::visit(Overload{
+                              [&](const proto::StoreRequest &r) { return store(peer, h, r); },
+                              [&](const proto::SearchRequest &r) { return search(peer, h, r); },
+                              [&](const proto::GetRequest &r) { return get(peer, h, r); },
+                              [&](const proto::DeleteRequest &r) { return remove(peer, h, r); },
+                              [&](const proto::HmacRequest &r) { return hmac(peer, h, r); },
+                              [&](const proto::DeriveRequest &r) { return derive(peer, h, r); },
+                              [&](const auto &) -> Result<ByteView> { return fail(Errc::Unsupported); },
+                      },
+                      request);
+}
+
+Result<void> Core::unlock()
+{
+    if (!locked())
+        return {};
+    auto file = vault::readVaultFile(m_dir);
+    if (!file)
+        return std::unexpected(file.error());
+    auto outer = vault::readOuter(*file);
+    if (!outer)
+        return std::unexpected(outer.error());
+    auto master = unlockMaster(*outer, *m_prompter, m_custodies);
+    if (!master)
+        return std::unexpected(master.error());
+    auto opened = vault::openVault(*file, master->span().first<crypto::kKeySize>());
+    if (!opened)
+        return std::unexpected(opened.error());
+    m_master = std::move(*master);
+    m_vault = std::move(*opened);
+    m_prompter->note(false);
+    return {};
+}
+
+// Every write goes through a copy: if serialising or writing fails, the vault in memory is unchanged.
+Result<void> Core::commit(vault::Vault next)
+{
+    auto bytes = vault::writeVault(next, master());
+    if (!bytes)
+        return std::unexpected(bytes.error());
+    if (auto written = vault::writeVaultFile(m_dir, *bytes); !written)
+        return std::unexpected(written.error());
+    m_vault = std::move(next);
+    return {};
+}
+
+const vault::Entry *Core::findOwn(ByteView owner, const proto::SecretId &id) const
+{
+    for (const vault::Entry &e : m_vault.entries) {
+        if (e.id == id && sameBytes(e.owner, owner))
+            return &e;
+    }
+    return nullptr; // also for another owner's id: its existence is not revealed
+}
+
+Result<void> Core::consent(const proto::Peer &peer, const vault::Entry &entry)
+{
+    auto grant = std::pair{ Bytes(entry.owner), entry.id };
+    if (m_grants.contains(grant))
+        return {};
+    auto answer = m_prompter->ask(proto::ConsentPrompt{ peer.exe, entry.label, static_cast<uint8_t>(proto::Op::Get) });
+    if (!answer)
+        return std::unexpected(answer.error());
+    const auto consent = std::get<proto::Consent>(*answer);
+    if (consent == proto::Consent::Deny)
+        return fail(Errc::Policy);
+    if (consent == proto::Consent::AllowUntilLock)
+        m_grants.insert(std::move(grant));
+    return {};
+}
+
+Result<ByteView> Core::status(const proto::Header &h)
+{
+    proto::StatusReply s;
+    s.locked = locked();
+    if (!locked()) {
+        for (const vault::Recipient &r : m_vault.recipients)
+            s.custodies.push_back(r.type);
+    } else if (auto file = vault::readVaultFile(m_dir)) {
+        if (auto outer = vault::readOuter(*file)) {
+            for (const vault::Recipient &r : outer->recipients)
+                s.custodies.push_back(r.type);
+        }
+    }
+    return proto::encodeReply(m_reply.span(), proto::Op::Status, h.id, s);
+}
+
+Result<ByteView> Core::store(const proto::Peer &peer, const proto::Header &h, const proto::StoreRequest &r)
+{
+    if (!uniqueNames(r.attributes))
+        return fail(Errc::Malformed);
+    vault::Entry e;
+    e.owner.assign(peer.owner.begin(), peer.owner.end());
+    e.collection = r.collection;
+    e.label = r.label;
+    for (const proto::Attribute &a : r.attributes)
+        e.attributes.push_back({ std::string(a.name), std::string(a.value) });
+    e.contentType = r.contentType;
+
+    vault::Vault next = m_vault;
+    if (r.replace) {
+        std::erase_if(next.entries, [&](const vault::Entry &old) {
+            return old.owner == e.owner && old.collection == e.collection
+                    && sameAttributes(old.attributes, e.attributes);
+        });
+    }
+    auto id = vault::putSecret(next, master(), std::move(e), r.value);
+    if (!id)
+        return std::unexpected(id.error());
+    if (auto committed = commit(std::move(next)); !committed)
+        return std::unexpected(committed.error());
+    return proto::encodeReply(m_reply.span(), proto::Op::Store, h.id, proto::StoreReply{ *id });
+}
+
+Result<ByteView> Core::search(const proto::Peer &peer, const proto::Header &h, const proto::SearchRequest &r)
+{
+    proto::SearchReply out;
+    for (const vault::Entry &e : m_vault.entries) {
+        if (!sameBytes(e.owner, peer.owner) || (!r.collection.empty() && e.collection != r.collection))
+            continue;
+        if (!std::ranges::all_of(r.attributes,
+                                 [&](const proto::Attribute &a) { return has(e.attributes, a.name, a.value); }))
+            continue;
+        out.items.push_back({ e.id, e.collection, e.label, views(e.attributes), e.contentType, e.created, e.modified });
+    }
+    return proto::encodeReply(m_reply.span(), proto::Op::Search, h.id, out);
+}
+
+Result<ByteView> Core::get(const proto::Peer &peer, const proto::Header &h, const proto::GetRequest &r)
+{
+    const vault::Entry *entry = findOwn(peer.owner, r.id);
+    if (!entry)
+        return fail(Errc::NotFound);
+    if (auto allowed = consent(peer, *entry); !allowed)
+        return std::unexpected(allowed.error());
+    auto value = vault::getSecret(m_vault, master(), peer.owner, r.id);
+    if (!value)
+        return std::unexpected(value.error());
+    return proto::encodeReply(m_reply.span(), proto::Op::Get, h.id, proto::GetReply{ value->span() });
+}
+
+Result<ByteView> Core::remove(const proto::Peer &peer, const proto::Header &h, const proto::DeleteRequest &r)
+{
+    if (!findOwn(peer.owner, r.id))
+        return fail(Errc::NotFound);
+    vault::Vault next = m_vault;
+    std::erase_if(next.entries, [&](const vault::Entry &e) { return e.id == r.id; });
+    if (auto committed = commit(std::move(next)); !committed)
+        return std::unexpected(committed.error());
+    m_grants.erase({ Bytes(peer.owner.begin(), peer.owner.end()), r.id });
+    return proto::encodeReply(m_reply.span(), proto::Op::Delete, h.id, proto::EmptyReply{});
+}
+
+Result<ByteView> Core::hmac(const proto::Peer &peer, const proto::Header &h, const proto::HmacRequest &r)
+{
+    if (!findOwn(peer.owner, r.id))
+        return fail(Errc::NotFound);
+    auto value = vault::getSecret(m_vault, master(), peer.owner, r.id);
+    if (!value)
+        return std::unexpected(value.error());
+    proto::HmacReply reply;
+    crypto::hmacSha256(reply.mac, value->span(), r.data);
+    return proto::encodeReply(m_reply.span(), proto::Op::Hmac, h.id, reply);
+}
+
+Result<ByteView> Core::derive(const proto::Peer &peer, const proto::Header &h, const proto::DeriveRequest &r)
+{
+    if (!findOwn(peer.owner, r.id))
+        return fail(Errc::NotFound);
+    auto value = vault::getSecret(m_vault, master(), peer.owner, r.id);
+    auto key = secureArena().allocate(r.length);
+    if (!value)
+        return std::unexpected(value.error());
+    if (!key)
+        return std::unexpected(key.error());
+    crypto::hkdf(key->span(), value->span(), {}, r.info);
+    return proto::encodeReply(m_reply.span(), proto::Op::Derive, h.id, proto::DeriveReply{ key->span() });
+}
+
+} // namespace bsecret::core

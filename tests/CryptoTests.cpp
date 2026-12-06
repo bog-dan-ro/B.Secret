@@ -48,6 +48,16 @@ TEST_CASE("XChaCha20-Poly1305 round trip; any change is refused and the output w
     CHECK_FALSE(aeadDecrypt(wrongSize, cipher, aad, nonce, key));
 }
 
+TEST_CASE("HMAC-SHA256: RFC 4231 test cases 2 and 6 (key longer than a block)")
+{
+    std::array<uint8_t, 32> out;
+    crypto::hmacSha256(out, view("Jefe"), view("what do ya want for nothing?"));
+    CHECK(Bytes(out.begin(), out.end()) == hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    const Bytes key(131, 0xaa);
+    crypto::hmacSha256(out, key, view("Test Using Larger Than Block-Size Key - Hash Key First"));
+    CHECK(Bytes(out.begin(), out.end()) == hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+}
+
 TEST_CASE("BLAKE2b-256 MAC depends on key and data")
 {
     std::array<uint8_t, kKeySize> key{};

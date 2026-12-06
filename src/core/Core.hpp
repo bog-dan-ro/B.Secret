@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// bsecret-core's request handling: the broker forwards each client request with the peer it resolved
+// (docs/protocols.md §2); the core re-checks the peer, decodes the request again and runs it on the
+// vault. One request at a time: a request that needs the master while locked waits for the unlock
+// prompt, a raw release for the consent prompt (protocol decisions P4, P7).
+// Holds the vault's flock for its whole life: a second core of the same user gets Errc::Busy.
+#pragma once
+
+#include "Prompter.hpp"
+#include "Unlock.hpp"
+#include "proto/CoreChannel.hpp"
+#include "proto/Native.hpp"
+
+#include <memory>
+#include <set>
+#include <string>
+#include <utility>
+
+namespace bsecret::core {
+
+class Core
+{
+public:
+    // dir: the vault directory ($XDG_DATA_HOME/bsecret), created 0700 if missing.
+    static Result<std::unique_ptr<Core>> open(const std::string &dir, std::unique_ptr<Prompter> prompter,
+                                              Custodies custodies);
+
+    // One Forward from the broker -> the Back to send it (a view into the core's own buffer, valid
+    // until the next call or wipeOutput()). Fails only if the Forward itself is malformed: a broker
+    // fault, never a client's; every client error is a reply.
+    Result<ByteView> handleForward(ByteView forward);
+    // Wipes the last Back (it can hold a secret value) once it has been sent.
+    void wipeOutput();
+
+    bool locked() const { return m_master.size() == 0; }
+    void lock();
+
+private:
+    Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, SecureBuffer reply,
+         SecureBuffer out);
+
+    Result<ByteView> handle(const proto::Peer &peer, ByteView message);
+    Result<ByteView> run(const proto::Peer &peer, const proto::Header &header, const proto::Request &request);
+    Result<void> unlock();
+    Result<void> commit(vault::Vault next);
+    crypto::Key master() const;
+    const vault::Entry *findOwn(ByteView owner, const proto::SecretId &id) const;
+    Result<void> consent(const proto::Peer &peer, const vault::Entry &entry);
+
+    Result<ByteView> status(const proto::Header &h);
+    Result<ByteView> store(const proto::Peer &peer, const proto::Header &h, const proto::StoreRequest &r);
+    Result<ByteView> search(const proto::Peer &peer, const proto::Header &h, const proto::SearchRequest &r);
+    Result<ByteView> get(const proto::Peer &peer, const proto::Header &h, const proto::GetRequest &r);
+    Result<ByteView> remove(const proto::Peer &peer, const proto::Header &h, const proto::DeleteRequest &r);
+    Result<ByteView> hmac(const proto::Peer &peer, const proto::Header &h, const proto::HmacRequest &r);
+    Result<ByteView> derive(const proto::Peer &peer, const proto::Header &h, const proto::DeriveRequest &r);
+
+    std::string m_dir;
+    Fd m_lock;
+    std::unique_ptr<Prompter> m_prompter;
+    Custodies m_custodies;
+    SecureBuffer m_reply; // the native reply
+    SecureBuffer m_out; // the Back around it
+    SecureBuffer m_master; // empty while locked
+    vault::Vault m_vault; // the decrypted index (metadata only) while unlocked
+    std::set<std::pair<Bytes, proto::SecretId>> m_grants; // consent "until lock"
+};
+
+} // namespace bsecret::core

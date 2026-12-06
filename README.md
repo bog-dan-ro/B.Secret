@@ -1,8 +1,9 @@
 # B.Secret
 
 Hardened secret manager for B.QS: each secret is delivered only to the program that owns it, and the
-vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key). Work in progress: the vault and custody libraries exist; the core, broker and clients do not
-yet.
+vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key).
+Work in progress: the vault, custody, identity and protocol libraries and the core's request handling
+exist; the core executable, the broker and the clients do not yet.
 
 ## Build
 
@@ -51,6 +52,7 @@ reset, PIN tries again) as `bogdan` in a logind seat session, and records it aga
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
 | `src/custody/piv` | PIV card custody (retired slots 82–95 only) over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
+| `src/core` | `bsecret-core`'s request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs) and every protocol decoder (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto]`) | host only |
 
 ## License
