@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Broker <-> core over their socketpair (docs/protocols.md §2). The broker forwards a client message
+// verbatim with the peer it resolved; the core decodes that message again itself and answers with a
+// native reply, which the broker passes back. The header's id is the broker's connection number.
+#pragma once
+
+#include "Wire.hpp"
+
+namespace bsecret::proto {
+
+constexpr uint16_t kForward = 0x0100; // broker -> core
+constexpr uint16_t kBack = 0x0101; // core -> broker
+constexpr size_t kMaxExe = 4096;
+// A Forward carries a whole client message plus the peer.
+constexpr size_t kMaxCoreMessage = kMaxMessage + 8 * 1024;
+
+struct Peer
+{
+    ByteView owner; // u8 length, 1..255: identity::ownerId
+    std::string_view exe; // u16 length, 1..kMaxExe
+    uint32_t pid = 0; // for logs only
+    uint32_t uid = 0;
+    uint64_t cgroupId = 0;
+};
+
+struct Forward
+{
+    uint32_t conn = 0;
+    Peer peer;
+    ByteView message; // the client's message, 1..kMaxMessage bytes
+};
+Result<ByteView> encodeForward(std::span<uint8_t> out, const Forward &forward);
+Result<Forward> decodeForward(ByteView message);
+
+struct Back
+{
+    uint32_t conn = 0;
+    ByteView message; // the native reply, 1..kMaxMessage bytes
+};
+Result<ByteView> encodeBack(std::span<uint8_t> out, const Back &back);
+Result<Back> decodeBack(ByteView message);
+
+} // namespace bsecret::proto

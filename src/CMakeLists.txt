@@ -13,6 +13,15 @@ target_include_directories(bsecret_base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 add_library(bsecret_identity STATIC identity/Identity.cpp identity/Identity.hpp)
 target_link_libraries(bsecret_identity PUBLIC bsecret_base)
 
+# Frame codecs of the native, broker<->core and prompt protocols (docs/protocols.md); libc only, every
+# decoder a fuzz target.
+add_library(bsecret_proto STATIC
+    proto/CoreChannel.cpp proto/CoreChannel.hpp
+    proto/Native.cpp proto/Native.hpp
+    proto/Prompt.cpp proto/Prompt.hpp
+    proto/Wire.cpp proto/Wire.hpp)
+target_link_libraries(bsecret_proto PUBLIC bsecret_base)
+
 # The only library that may include sodium.h or openssl/*.
 add_library(bsecret_crypto STATIC
     crypto/Crypto.hpp

@@ -8,5 +8,9 @@ if(BSECRET_HAVE_TPM)
     target_compile_definitions(bsecret-fuzz-vault PRIVATE BSECRET_HAVE_TPM)
 endif()
 
+add_executable(bsecret-fuzz-proto FuzzProto.cpp)
+target_link_libraries(bsecret-fuzz-proto PRIVATE bsecret_proto)
+target_link_options(bsecret-fuzz-proto PRIVATE -fsanitize=fuzzer)
+
 add_executable(bsecret-fuzz-seeds MakeSeeds.cpp)
-target_link_libraries(bsecret-fuzz-seeds PRIVATE bsecret_custody)
+target_link_libraries(bsecret-fuzz-seeds PRIVATE bsecret_custody bsecret_proto)

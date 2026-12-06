@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "Native.hpp"
+
+#include <algorithm>
+
+namespace bsecret::proto {
+
+namespace {
+
+template <typename... F>
+struct Overload : F...
+{
+    using F::operator()...;
+};
+
+void id(SpanWriter &out, const SecretId &id)
+{
+    out.bytes(id);
+}
+
+void body(SpanWriter &, const StatusRequest &) { }
+void body(SpanWriter &, const LockRequest &) { }
+void body(SpanWriter &out, const GetRequest &r)
+{
+    id(out, r.id);
+}
+void body(SpanWriter &out, const DeleteRequest &r)
+{
+    id(out, r.id);
+}
+void body(SpanWriter &out, const StoreRequest &r)
+{
+    out.u8(r.replace ? 1 : 0);
+    wire::str8(out, r.collection);
+    wire::str16(out, r.label);
+    wire::attributes(out, r.attributes);
+    wire::str8(out, r.contentType);
+    wire::blob32(out, r.value, kMaxValue);
+}
+void body(SpanWriter &out, const SearchRequest &r)
+{
+    wire::str8(out, r.collection);
+    wire::attributes(out, r.attributes);
+}
+void body(SpanWriter &out, const HmacRequest &r)
+{
+    id(out, r.id);
+    wire::blob32(out, r.data, kMaxValue);
+}
+void body(SpanWriter &out, const DeriveRequest &r)
+{
+    id(out, r.id);
+    if (r.info.size() > 0xffff || r.length < 1 || r.length > kMaxDerived)
+        return out.fail();
+    out.u16(static_cast<uint16_t>(r.info.size()));
+    out.bytes(r.info);
+    out.u8(r.length);
+}
+
+Result<Request> readRequest(Op op, Reader &in)
+{
+    switch (op) {
+    case Op::Status:
+        return StatusRequest{};
+    case Op::Lock:
+        return LockRequest{};
+    case Op::Get:
+        return GetRequest{ wire::secretId(in) };
+    case Op::Delete:
+        return DeleteRequest{ wire::secretId(in) };
+    case Op::Store: {
+        StoreRequest r;
+        const uint8_t replace = in.u8();
+        r.replace = replace == 1;
+        r.collection = wire::str8(in);
+        r.label = wire::str16(in);
+        r.attributes = wire::attributes(in);
+        r.contentType = wire::str8(in);
+        r.value = wire::blob32(in, kMaxValue);
+        if (replace > 1)
+            in.fail();
+        return r;
+    }
+    case Op::Search: {
+        SearchRequest r;
+        r.collection = wire::str8(in);
+        r.attributes = wire::attributes(in);
+        return r;
+    }
+    case Op::Hmac: {
+        HmacRequest r;
+        r.id = wire::secretId(in);
+        r.data = wire::blob32(in, kMaxValue);
+        return r;
+    }
+    case Op::Derive: {
+        DeriveRequest r;
+        r.id = wire::secretId(in);
+        r.info = in.bytes(in.u16());
+        r.length = in.u8();
+        if (r.length < 1 || r.length > kMaxDerived)
+            in.fail();
+        return r;
+    }
+    }
+    return fail(Errc::Unsupported);
+}
+
+void itemInfo(SpanWriter &out, const ItemInfo &i)
+{
+    id(out, i.id);
+    wire::str8(out, i.collection);
+    wire::str16(out, i.label);
+    wire::attributes(out, i.attributes);
+    wire::str8(out, i.contentType);
+    out.u64(i.created);
+    out.u64(i.modified);
+}
+
+ItemInfo itemInfo(Reader &in)
+{
+    ItemInfo i;
+    i.id = wire::secretId(in);
+    i.collection = wire::str8(in);
+    i.label = wire::str16(in);
+    i.attributes = wire::attributes(in);
+    i.contentType = wire::str8(in);
+    i.created = in.u64();
+    i.modified = in.u64();
+    return i;
+}
+
+// Whether body is what op answers with.
+bool answers(Op op, const ReplyBody &body)
+{
+    switch (op) {
+    case Op::Status:
+        return std::holds_alternative<StatusReply>(body);
+    case Op::Store:
+        return std::holds_alternative<StoreReply>(body);
+    case Op::Search:
+        return std::holds_alternative<SearchReply>(body);
+    case Op::Get:
+        return std::holds_alternative<GetReply>(body);
+    case Op::Hmac:
+        return std::holds_alternative<HmacReply>(body);
+    case Op::Derive:
+        return std::holds_alternative<DeriveReply>(body);
+    case Op::Delete:
+    case Op::Lock:
+        return std::holds_alternative<EmptyReply>(body);
+    }
+    return false;
+}
+
+void replyBody(SpanWriter &out, const ReplyBody &body)
+{
+    std::visit(Overload{
+                       [&](const StatusReply &r) {
+                           out.u8(r.locked ? 1 : 0);
+                           if (r.custodies.size() > 0xff)
+                               return out.fail();
+                           out.u8(static_cast<uint8_t>(r.custodies.size()));
+                           for (uint16_t type : r.custodies)
+                               out.u16(type);
+                       },
+                       [&](const StoreReply &r) { id(out, r.id); },
+                       [&](const SearchReply &r) {
+                           if (r.items.size() > 0xffff)
+                               return out.fail();
+                           out.u16(static_cast<uint16_t>(r.items.size()));
+                           for (const ItemInfo &i : r.items)
+                               itemInfo(out, i);
+                       },
+                       [&](const GetReply &r) { wire::blob32(out, r.value, kMaxValue); },
+                       [&](const HmacReply &r) { out.bytes(r.mac); },
+                       [&](const DeriveReply &r) {
+                           if (r.key.empty() || r.key.size() > kMaxDerived)
+                               return out.fail();
+                           out.u8(static_cast<uint8_t>(r.key.size()));
+                           out.bytes(r.key);
+                       },
+                       [&](const EmptyReply &) {},
+               },
+               body);
+}
+
+ReplyBody readReplyBody(Op op, Reader &in)
+{
+    switch (op) {
+    case Op::Status: {
+        StatusReply r;
+        const uint8_t locked = in.u8();
+        r.locked = locked != 0;
+        const uint8_t count = in.u8();
+        for (uint8_t i = 0; i < count && in.ok(); ++i)
+            r.custodies.push_back(in.u16());
+        if (locked > 1)
+            in.fail();
+        return r;
+    }
+    case Op::Store:
+        return StoreReply{ wire::secretId(in) };
+    case Op::Search: {
+        SearchReply r;
+        const uint16_t count = in.u16();
+        if (count > in.remaining() / (16 + 1 + 2 + 2 + 1 + 16)) { // the smallest item
+            in.fail();
+            return r;
+        }
+        for (uint16_t i = 0; i < count && in.ok(); ++i)
+            r.items.push_back(itemInfo(in));
+        return r;
+    }
+    case Op::Get:
+        return GetReply{ wire::blob32(in, kMaxValue) };
+    case Op::Hmac: {
+        HmacReply r;
+        const ByteView mac = in.bytes(kMacSize);
+        std::copy(mac.begin(), mac.end(), r.mac.begin());
+        return r;
+    }
+    case Op::Derive: {
+        const uint8_t n = in.u8();
+        if (n < 1 || n > kMaxDerived)
+            in.fail();
+        return DeriveReply{ in.bytes(n) };
+    }
+    case Op::Delete:
+    case Op::Lock:
+        return EmptyReply{};
+    }
+    in.fail();
+    return EmptyReply{};
+}
+
+bool knownOp(uint16_t type)
+{
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Lock);
+}
+
+} // namespace
+
+// The Request alternatives follow the Op numbering.
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Lock));
+static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);
+static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Lock) - 1, Request>, LockRequest>);
+
+Op opOf(const Request &request)
+{
+    return static_cast<Op>(request.index() + 1);
+}
+
+Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t requestId, const Request &request)
+{
+    SpanWriter w(out);
+    wire::writeHeader(w, static_cast<uint16_t>(opOf(request)), requestId);
+    std::visit([&](const auto &r) { body(w, r); }, request);
+    return wire::finish(w);
+}
+
+Result<DecodedRequest> decodeRequest(ByteView message)
+{
+    if (message.size() > kMaxMessage)
+        return fail(Errc::TooLarge);
+    Reader in(message);
+    auto header = wire::readHeader(in);
+    if (!header)
+        return std::unexpected(header.error());
+    if (!knownOp(header->type))
+        return fail(Errc::Unsupported);
+    // Built in place: moving a variant of empty structs trips GCC's -Wmaybe-uninitialized.
+    Result<DecodedRequest> decoded(std::in_place);
+    decoded->header = *header;
+    if (auto request = readRequest(static_cast<Op>(header->type), in); !request)
+        return std::unexpected(request.error());
+    else
+        decoded->request = std::move(*request);
+    if (auto ended = wire::end(in); !ended)
+        return std::unexpected(ended.error());
+    return decoded;
+}
+
+Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t requestId, Error error)
+{
+    SpanWriter w(out);
+    wire::writeHeader(w, static_cast<uint16_t>(op) | kReplyBit, requestId);
+    wire::writeStatus(w, error);
+    return wire::finish(w);
+}
+
+Result<ByteView> encodeReply(std::span<uint8_t> out, Op op, uint32_t requestId, const ReplyBody &body)
+{
+    if (!answers(op, body))
+        return fail(Errc::Malformed);
+    SpanWriter w(out);
+    wire::writeHeader(w, static_cast<uint16_t>(op) | kReplyBit, requestId);
+    wire::writeStatus(w, std::nullopt);
+    replyBody(w, body);
+    return wire::finish(w);
+}
+
+Result<DecodedReply> decodeReply(ByteView message)
+{
+    if (message.size() > kMaxMessage)
+        return fail(Errc::TooLarge);
+    Reader in(message);
+    auto header = wire::readHeader(in);
+    if (!header)
+        return std::unexpected(header.error());
+    if (!(header->type & kReplyBit) || !knownOp(header->type & ~kReplyBit))
+        return fail(Errc::Malformed);
+    header->type &= ~kReplyBit;
+    auto status = wire::readStatus(in);
+    if (!status)
+        return std::unexpected(status.error());
+    DecodedReply reply{ *header, *status, EmptyReply{} };
+    if (!*status)
+        reply.body = readReplyBody(static_cast<Op>(header->type), in);
+    if (auto ended = wire::end(in); !ended)
+        return std::unexpected(ended.error());
+    return reply;
+}
+
+} // namespace bsecret::proto

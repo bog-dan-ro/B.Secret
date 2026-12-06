@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The native API, client <-> bsecretd (docs/protocols.md §1). The client never names an owner: the
+// broker derives it from the connection, and every operation acts on the caller's own entries.
+#pragma once
+
+#include "Wire.hpp"
+
+#include <variant>
+
+namespace bsecret::proto {
+
+constexpr size_t kMaxValue = 60 * 1024;
+constexpr size_t kMacSize = 32;
+constexpr size_t kMaxDerived = 64;
+
+enum class Op : uint16_t {
+    Status = 1,
+    Store = 2,
+    Search = 3,
+    Get = 4,
+    Delete = 5,
+    Hmac = 6,
+    Derive = 7,
+    Lock = 8,
+};
+
+// Requests.
+struct StatusRequest
+{
+};
+struct StoreRequest
+{
+    bool replace = false; // overwrite the caller's entry with the same collection and attributes
+    std::string_view collection;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    ByteView value; // <= kMaxValue
+};
+struct SearchRequest
+{
+    std::string_view collection; // empty: every collection
+    Attributes attributes; // all must match
+};
+struct GetRequest
+{
+    SecretId id{};
+};
+struct DeleteRequest
+{
+    SecretId id{};
+};
+struct HmacRequest
+{
+    SecretId id{};
+    ByteView data; // <= kMaxValue
+};
+struct DeriveRequest
+{
+    SecretId id{};
+    ByteView info; // u16 length
+    uint8_t length = 0; // 1..kMaxDerived
+};
+struct LockRequest
+{
+};
+using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
+                             DeriveRequest, LockRequest>;
+
+Op opOf(const Request &request);
+Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
+struct DecodedRequest
+{
+    Header header;
+    Request request;
+};
+Result<DecodedRequest> decodeRequest(ByteView message);
+
+// Reply bodies, one per operation (Delete and Lock have none).
+struct StatusReply
+{
+    bool locked = true;
+    std::vector<uint16_t> custodies; // recipient types the vault can be opened with
+};
+struct StoreReply
+{
+    SecretId id{};
+};
+struct ItemInfo
+{
+    SecretId id{};
+    std::string_view collection;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    uint64_t created = 0;
+    uint64_t modified = 0;
+};
+struct SearchReply
+{
+    std::vector<ItemInfo> items;
+};
+struct GetReply
+{
+    ByteView value; // <= kMaxValue
+};
+struct HmacReply
+{
+    std::array<uint8_t, kMacSize> mac{};
+};
+struct DeriveReply
+{
+    ByteView key; // 1..kMaxDerived
+};
+struct EmptyReply
+{
+};
+using ReplyBody = std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply>;
+
+// An error reply: header || status, nothing else.
+Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);
+// A success reply: body must be the one op answers with.
+Result<ByteView> encodeReply(std::span<uint8_t> out, Op op, uint32_t id, const ReplyBody &body);
+struct DecodedReply
+{
+    Header header; // type without kReplyBit
+    ReplyStatus status;
+    ReplyBody body; // EmptyReply when status is set
+};
+Result<DecodedReply> decodeReply(ByteView message);
+
+} // namespace bsecret::proto

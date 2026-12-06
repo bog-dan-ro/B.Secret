@@ -2,9 +2,13 @@
 // Writes the seed corpus for bsecret-fuzz-vault into DIR: a vault file with one recipient of each
 // v1 kind the codec parses (plus an unknown non-critical one; the TPM one is shaped like a sealed
 // object's TSS blobs, without a TPM) and three secrets, written with the
-// fuzzer's fixed master; and an index plaintext.
+// fuzzer's fixed master; and an index plaintext. Into PROTO_DIR: one message of each kind for
+// bsecret-fuzz-proto.
 #include "custody/Passphrase.hpp"
 #include "custody/Recovery.hpp"
+#include "proto/CoreChannel.hpp"
+#include "proto/Native.hpp"
+#include "proto/Prompt.hpp"
 #include "vault/Vault.hpp"
 
 #include <algorithm>
@@ -35,15 +39,58 @@ Entry meta(std::string_view owner, std::string label, size_t attributes)
     return e;
 }
 
+// One message of each kind, as the protocols send them.
+bool protoSeeds(const std::string &dir)
+{
+    using namespace bsecret::proto;
+    static uint8_t buf[kMaxCoreMessage];
+    const SecretId id{ 1, 2, 3 };
+    const Attributes attrs = { { "service", "ssh" }, { "user", "bogdan" } };
+    const ItemInfo item{ id, "login", "key", attrs, "text/plain", 1, 2 };
+    std::vector<Bytes> seeds;
+    auto add = [&](const Result<ByteView> &m) {
+        if (m)
+            seeds.emplace_back(m->begin(), m->end());
+        return m.has_value();
+    };
+    bool ok = true;
+    for (const Request &r : std::initializer_list<Request>{
+                 StatusRequest{}, StoreRequest{ true, "login", "key", attrs, "text/plain", view("value") },
+                 SearchRequest{ "login", attrs }, GetRequest{ id }, DeleteRequest{ id },
+                 HmacRequest{ id, view("data") }, DeriveRequest{ id, view("info"), 32 }, LockRequest{} })
+        ok &= add(encodeRequest(buf, 1, r));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 1, 3 } }));
+    ok &= add(encodeReply(buf, Op::Store, 1, StoreReply{ id }));
+    ok &= add(encodeReply(buf, Op::Search, 1, SearchReply{ { item, item } }));
+    ok &= add(encodeReply(buf, Op::Get, 1, GetReply{ view("value") }));
+    ok &= add(encodeReply(buf, Op::Delete, 1, EmptyReply{}));
+    ok &= add(encodeError(buf, Op::Get, 1, { Errc::PinRefused, 4 }));
+    const Bytes request = seeds[3]; // the Get request
+    const Bytes owner = { 'e', 'x', 'e', ':', '/', 'b' };
+    ok &= add(encodeForward(buf, { 7, { owner, "/b", 100, 1000, 5191 }, request }));
+    ok &= add(encodeBack(buf, { 7, seeds[11] })); // the Get reply
+    ok &= add(encodePrompt(buf, 2, UnlockPrompt{ 1, "card", 5 }));
+    ok &= add(encodePrompt(buf, 3, ConsentPrompt{ "/usr/bin/b", "key", 4 }));
+    ok &= add(encodePrompt(buf, 0, StateNote{ true }));
+    ok &= add(encodeAnswer(buf, 2, UnlockAnswer{ false, view("123456") }));
+    ok &= add(encodeAnswer(buf, 3, Consent::AllowOnce));
+    ok &= add(encodeAnswerError(buf, kUnlockPrompt, 2, { Errc::Policy }));
+    for (size_t i = 0; i < seeds.size() && ok; ++i)
+        ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s DIR\n", argv[0]);
+    if (argc != 3) {
+        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR\n", argv[0]);
         return 2;
     }
     const std::string dir = argv[1];
+    if (!protoSeeds(argv[2]))
+        return 1;
     auto master = secureArena().allocate(kMasterSize);
     auto kek = secureArena().allocate(crypto::kKeySize);
     auto recoveryKey = custody::newRecoveryKey();
@@ -95,6 +142,6 @@ int main(int argc, char **argv)
     auto index = encodeIndex(v.entries);
     if (!file || !index || !save(dir + "/vault", *file) || !save(dir + "/index", index->plain))
         return 1;
-    std::printf("seeds written to %s\n", dir.c_str());
+    std::printf("seeds written to %s and %s\n", dir.c_str(), argv[2]);
     return 0;
 }

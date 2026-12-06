@@ -1,0 +1,78 @@
+# Protocols v1
+
+Three channels, one framing. Code: `src/proto/` (`Wire`, `Native`, `CoreChannel`, `Prompt`); every
+decoder is a fuzz target (`fuzz/run.sh BUILD proto`).
+
+```
+client ──native socket──► bsecretd ──socketpair (bsecretd fd 3)──► bsecret-core ◄──socketpair (core fd 3)── B.QS
+          §1 native API                §2 broker <-> core                             §3 prompt channel
+```
+
+## Framing (all channels)
+
+- AF_UNIX **`SOCK_SEQPACKET`**: one message per packet. A packet larger than the channel's limit, or
+  received with `MSG_TRUNC`, closes the connection.
+- Limit **64 KiB per message** (`kMaxMessage`); a broker→core `Forward` may add 8 KiB for the peer.
+- All integers **little-endian**, as in the vault.
+- Header, 8 bytes: `type u16 | flags u16 | id u32`. `flags` must be 0. The requester chooses `id`; the
+  reply echoes it. A reply's type is the request's type `| 0x8000`.
+- Reply body: `status u8 | detail i32`, then the reply's fields only if `status` is 0. A non-zero status
+  is an `Errc` value (`src/base/Error.hpp`, numbers fixed: 1 System, 2 ArenaFull, 3 Malformed,
+  4 Unsupported, 5 TooLarge, 6 AuthFailed, 7 NotFound, 8 Busy, 9 Transport, 10 CardStatus,
+  11 PinRefused, 12 PinBlocked, 13 Policy, 14 Tpm); readers refuse unknown values and a detail with
+  status 0.
+- Fields: `str8` = `u8` length ‖ UTF-8; `str16` = `u16` length ‖ UTF-8; `attributes` = `u16` count ×
+  (name `str8`, value `str16`); `id` = 16 bytes; `blob32` = `u32` length ‖ bytes; times `u64` seconds.
+- A message must use its packet exactly: nothing may follow the last field. The encodings are
+  canonical (one byte string per message), which the fuzzer checks by re-encoding.
+
+## 1. Native API — client ↔ `bsecretd`
+
+Socket `$XDG_RUNTIME_DIR/bsecret/socket` (directory 0700). The client never names an owner: the broker
+derives it from the connection (`SO_PEERPIDFD`, `src/identity`), and every operation acts on the
+caller's own entries only.
+
+| Type | Request body | Reply fields |
+|---|---|---|
+| 1 Status | — | `locked u8` (0/1), custodies: `u8` count × `u16` recipient type |
+| 2 Store | `replace u8` (0/1), collection `str8`, label `str16`, `attributes`, content type `str8`, value `blob32` (≤ 60 KiB) | `id` |
+| 3 Search | collection `str8` (empty = all), `attributes` (all must match) | `u16` count × item: `id`, collection `str8`, label `str16`, `attributes`, content type `str8`, created `u64`, modified `u64` |
+| 4 Get | `id` | value `blob32` (≤ 60 KiB) |
+| 5 Delete | `id` | — |
+| 6 Hmac | `id`, data `blob32` (≤ 60 KiB) | 32 bytes: HMAC-SHA256(key = the secret's value, data) |
+| 7 Derive | `id`, info (`u16` length ‖ bytes), length `u8` (1…64) | key: `u8` length (1…64) ‖ HKDF-SHA256(IKM = the value, empty salt, info) |
+| 8 Lock | — | — |
+
+- A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
+  narrower.
+- `Store` with `replace` = 1 overwrites the caller's entry with the same collection and attributes;
+  with 0 it always adds an entry.
+- `Get` is a raw release: the core asks for consent per the entry's policy (always, for unconfined
+  programs). `Hmac` and `Derive` are Tier 0: the value never leaves the core.
+- A request that needs the master while the vault is locked waits for the unlock prompt; a cancelled
+  prompt answers `Policy`. `Lock` wipes the master.
+
+## 2. Broker ↔ core — the socketpair on `bsecretd`'s fd 3
+
+| Type | Direction | Header `id` | Body |
+|---|---|---|---|
+| `0x0100` Forward | broker → core | connection number | owner (`u8` length 1…255 ‖ bytes), exe `str16` (1…4096 bytes), pid `u32`, uid `u32`, cgroup id `u64`, then the client's message verbatim (the rest of the packet, 1 byte … 64 KiB) |
+| `0x0101` Back | core → broker | connection number | the native reply verbatim (the rest of the packet) |
+
+The core decodes the forwarded client message again with the same codec and re-checks what it can:
+the uid is its own, the owner is `exe:` ‖ exe, the operation touches only that owner's entries. It
+cannot re-check the identity itself (a pidfd passed along proves nothing: a compromised broker could
+pass any same-uid process's). pid is for logs only.
+
+## 3. Prompt channel — the socketpair on `bsecret-core`'s fd 3, from B.QS
+
+The core asks, B.QS draws the prompt and answers. PINs and consent answers travel only here.
+
+| Type | Core → B.QS body | B.QS reply fields (after the status) |
+|---|---|---|
+| `0x0200` Unlock | custody `u16` (recipient type), label `str8`, tries `i16` (−1 = unknown) | `u8` 0 = cancelled, or 1 followed by the PIN: `u8` length (1…64) ‖ bytes |
+| `0x0201` Consent | exe `str16`, label `str16`, operation `u8` (a native type) | `u8`: 0 deny, 1 allow once, 2 allow until lock |
+| `0x0202` State | `locked u8` (0/1) | none: a notification (header `id` 0) |
+
+B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the
+packets of this channel into its SecureArena, so the PIN never lands in ordinary memory.

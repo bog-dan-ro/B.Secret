@@ -18,6 +18,9 @@ target_link_libraries(bsecret-test-identity PRIVATE bsecret_identity)
 target_compile_definitions(bsecret-test-identity PRIVATE BSECRET_TEST_PEER="$<TARGET_FILE:bsecret-peer-helper>")
 add_dependencies(bsecret-test-identity bsecret-peer-helper)
 
+bsecret_test(bsecret-test-proto ProtoTests.cpp)
+target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
+
 bsecret_test(bsecret-test-crypto CryptoTests.cpp)
 target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 

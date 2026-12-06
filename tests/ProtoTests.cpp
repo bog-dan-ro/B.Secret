@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The three protocols' codecs (docs/protocols.md): exact bytes for one message per channel, round
+// trips of every message, and every bound.
+#include "Hex.hpp"
+#include "proto/CoreChannel.hpp"
+#include "proto/Native.hpp"
+#include "proto/Prompt.hpp"
+
+#include <doctest/doctest.h>
+
+#include <deque>
+#include <string>
+
+using namespace bsecret;
+using namespace bsecret::proto;
+using bsecret::test::hex;
+
+namespace {
+
+std::vector<uint8_t> g_buffer(kMaxCoreMessage + 16);
+
+std::span<uint8_t> buffer()
+{
+    return g_buffer;
+}
+
+Bytes copy(ByteView b)
+{
+    return { b.begin(), b.end() };
+}
+
+// Decoders return views into the message: keep each decoded message alive for the whole run.
+std::deque<Bytes> g_kept;
+ByteView keep(Bytes b)
+{
+    return g_kept.emplace_back(std::move(b));
+}
+
+template <typename T>
+Bytes encoded(const Result<T> &r)
+{
+    REQUIRE(r);
+    return copy(*r);
+}
+
+SecretId someId()
+{
+    SecretId id;
+    for (size_t i = 0; i < id.size(); ++i)
+        id[i] = static_cast<uint8_t>(0xA0 + i);
+    return id;
+}
+
+Request roundTrip(const Request &request)
+{
+    const ByteView bytes = keep(encoded(encodeRequest(buffer(), 7, request)));
+    auto decoded = decodeRequest(bytes);
+    REQUIRE(decoded);
+    CHECK(decoded->header.type == static_cast<uint16_t>(opOf(request)));
+    CHECK(decoded->header.id == 7);
+    // Canonical: decoding and encoding again gives the same bytes.
+    CHECK(encoded(encodeRequest(buffer(), 7, decoded->request)) == copy(bytes));
+    return decoded->request;
+}
+
+// Every prefix of a valid message is refused.
+template <typename Decode>
+void checkTruncations(const Bytes &message, Decode decode)
+{
+    for (size_t n = 0; n < message.size(); ++n)
+        CHECK_FALSE(decode(ByteView(message).first(n)));
+}
+
+} // namespace
+
+TEST_CASE("Native wire bytes: header type | flags | id, little-endian; a Get request")
+{
+    const Bytes get = encoded(encodeRequest(buffer(), 0x12345678, GetRequest{ someId() }));
+    CHECK(get == hex("0400 0000 78563412 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+    const Bytes error = encoded(encodeError(buffer(), Op::Get, 0x12345678, { Errc::PinRefused, 4 }));
+    CHECK(error == hex("0480 0000 78563412 0b 04000000"));
+}
+
+TEST_CASE("Native requests round trip")
+{
+    roundTrip(StatusRequest{});
+    roundTrip(LockRequest{});
+    CHECK(std::get<GetRequest>(roundTrip(GetRequest{ someId() })).id == someId());
+    CHECK(std::get<DeleteRequest>(roundTrip(DeleteRequest{ someId() })).id == someId());
+
+    const Bytes value(100, 0x5a);
+    StoreRequest store{ true, "login", "ssh key", { { "service", "ssh" }, { "user", "bogdan" } }, "text/plain", value };
+    const auto s = std::get<StoreRequest>(roundTrip(store));
+    CHECK(s.replace);
+    CHECK(s.collection == "login");
+    CHECK(s.label == "ssh key");
+    REQUIRE(s.attributes.size() == 2);
+    CHECK(s.attributes[1].name == "user");
+    CHECK(s.attributes[1].value == "bogdan");
+    CHECK(s.contentType == "text/plain");
+    CHECK(copy(s.value) == value);
+
+    const auto q = std::get<SearchRequest>(roundTrip(SearchRequest{ "", { { "service", "ssh" } } }));
+    CHECK(q.collection.empty());
+    CHECK(q.attributes.size() == 1);
+
+    const auto h = std::get<HmacRequest>(roundTrip(HmacRequest{ someId(), view("data") }));
+    CHECK(text(h.data) == "data");
+    const auto d = std::get<DeriveRequest>(roundTrip(DeriveRequest{ someId(), view("info"), 64 }));
+    CHECK(text(d.info) == "info");
+    CHECK(d.length == 64);
+}
+
+TEST_CASE("Native replies round trip, success and every error")
+{
+    auto reply = [](Op op, const ReplyBody &body) {
+        const ByteView bytes = keep(encoded(encodeReply(buffer(), op, 9, body)));
+        auto decoded = decodeReply(bytes);
+        REQUIRE(decoded);
+        CHECK(decoded->header.type == static_cast<uint16_t>(op));
+        CHECK(decoded->header.id == 9);
+        CHECK_FALSE(decoded->status);
+        return decoded->body;
+    };
+    const auto st = std::get<StatusReply>(reply(Op::Status, StatusReply{ false, { 1, 3, 5 } }));
+    CHECK_FALSE(st.locked);
+    CHECK(st.custodies == std::vector<uint16_t>{ 1, 3, 5 });
+    CHECK(std::get<StoreReply>(reply(Op::Store, StoreReply{ someId() })).id == someId());
+    ItemInfo item{ someId(), "login", "ssh key", { { "service", "ssh" } }, "text/plain", 10, 20 };
+    const auto sr = std::get<SearchReply>(reply(Op::Search, SearchReply{ { item, item } }));
+    REQUIRE(sr.items.size() == 2);
+    CHECK(sr.items[1].label == "ssh key");
+    CHECK(sr.items[1].modified == 20);
+    CHECK(text(std::get<GetReply>(reply(Op::Get, GetReply{ view("hunter2") })).value) == "hunter2");
+    HmacReply mac;
+    mac.mac.fill(0x33);
+    CHECK(std::get<HmacReply>(reply(Op::Hmac, mac)).mac == mac.mac);
+    CHECK(text(std::get<DeriveReply>(reply(Op::Derive, DeriveReply{ view("k") })).key) == "k");
+    CHECK(std::holds_alternative<EmptyReply>(reply(Op::Delete, EmptyReply{})));
+    CHECK(std::holds_alternative<EmptyReply>(reply(Op::Lock, EmptyReply{})));
+
+    for (uint8_t code = 1; code <= static_cast<uint8_t>(kLastErrc); ++code) {
+        const Error e{ static_cast<Errc>(code), -1 };
+        auto decoded = decodeReply(encoded(encodeError(buffer(), Op::Get, 1, e)));
+        REQUIRE(decoded);
+        REQUIRE(decoded->status);
+        CHECK(decoded->status->code == e.code);
+        CHECK(decoded->status->detail == -1);
+    }
+    CHECK(encodeReply(buffer(), Op::Get, 1, EmptyReply{}).error().code == Errc::Malformed); // not Get's body
+}
+
+TEST_CASE("Native bounds: value size, derive length, flags, ops, status, trailing and missing bytes")
+{
+    const Bytes max(kMaxValue, 1), over(kMaxValue + 1, 1);
+    CHECK(encodeRequest(buffer(), 1, StoreRequest{ false, "c", "l", {}, "t", max }));
+    CHECK(encodeRequest(buffer(), 1, StoreRequest{ false, "c", "l", {}, "t", over }).error().code == Errc::TooLarge);
+    CHECK(encodeReply(buffer(), Op::Get, 1, GetReply{ over }).error().code == Errc::TooLarge);
+    CHECK(encodeRequest(buffer(), 1, HmacRequest{ someId(), over }).error().code == Errc::TooLarge);
+    CHECK_FALSE(encodeRequest(buffer(), 1, DeriveRequest{ someId(), {}, 0 }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, DeriveRequest{ someId(), {}, 65 }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, StoreRequest{ false, std::string(256, 'c'), "l", {}, "t", {} }));
+    CHECK_FALSE(encodeReply(buffer(), Op::Derive, 1, DeriveReply{}));
+    CHECK_FALSE(encodeRequest(std::span(g_buffer).first(10), 1, GetRequest{})); // buffer too small
+
+    // A Store whose value length says kMaxValue + 1: refused by the decoder too.
+    Bytes store = encoded(encodeRequest(buffer(), 1, StoreRequest{ false, "c", "l", {}, "t", max }));
+    const size_t lengthAt = store.size() - kMaxValue - 4;
+    store[lengthAt] = static_cast<uint8_t>((kMaxValue + 1) & 0xff);
+    store[lengthAt + 1] = static_cast<uint8_t>((kMaxValue + 1) >> 8);
+    store.push_back(1);
+    CHECK(decodeRequest(store).error().code == Errc::Malformed);
+    CHECK(decodeRequest(Bytes(kMaxMessage + 1)).error().code == Errc::TooLarge);
+
+    const Bytes get = encoded(encodeRequest(buffer(), 1, GetRequest{ someId() }));
+    checkTruncations(get, decodeRequest);
+    Bytes longer = get;
+    longer.push_back(0);
+    CHECK(decodeRequest(longer).error().code == Errc::Malformed);
+    Bytes flags = get;
+    flags[2] = 1;
+    CHECK(decodeRequest(flags).error().code == Errc::Malformed);
+    for (int type : { 0, 9, 0x8004, 0x0100 }) {
+        Bytes t = get;
+        t[0] = static_cast<uint8_t>(type);
+        t[1] = static_cast<uint8_t>(type >> 8);
+        CHECK_FALSE(decodeRequest(t));
+    }
+    Bytes replace = encoded(encodeRequest(buffer(), 1, StoreRequest{}));
+    replace[kHeaderSize] = 2;
+    CHECK_FALSE(decodeRequest(replace));
+    Bytes derive = encoded(encodeRequest(buffer(), 1, DeriveRequest{ someId(), {}, 1 }));
+    derive.back() = 65;
+    CHECK_FALSE(decodeRequest(derive));
+
+    const Bytes ok = encoded(encodeReply(buffer(), Op::Get, 1, GetReply{ view("v") }));
+    checkTruncations(ok, decodeReply);
+    Bytes code = ok;
+    code[kHeaderSize] = static_cast<uint8_t>(kLastErrc) + 1;
+    CHECK_FALSE(decodeReply(code));
+    Bytes detailOnOk = encoded(encodeReply(buffer(), Op::Delete, 1, EmptyReply{}));
+    detailOnOk[kHeaderSize + 1] = 1;
+    CHECK_FALSE(decodeReply(detailOnOk));
+    Bytes errorWithBody = encoded(encodeError(buffer(), Op::Get, 1, { Errc::NotFound }));
+    errorWithBody.push_back(0);
+    CHECK_FALSE(decodeReply(errorWithBody));
+    CHECK_FALSE(decodeReply(get)); // a request is not a reply
+    CHECK_FALSE(decodeRequest(ok)); // and the other way round
+}
+
+TEST_CASE("Counts beyond the message are refused before anything is allocated")
+{
+    // A Search with attribute count 0xffff and no attributes.
+    Bytes search = encoded(encodeRequest(buffer(), 1, SearchRequest{}));
+    search[search.size() - 2] = 0xff;
+    search[search.size() - 1] = 0xff;
+    CHECK_FALSE(decodeRequest(search));
+    Bytes items = encoded(encodeReply(buffer(), Op::Search, 1, SearchReply{}));
+    items[items.size() - 2] = 0xff;
+    items[items.size() - 1] = 0xff;
+    CHECK_FALSE(decodeReply(items));
+}
+
+TEST_CASE("Broker <-> core: Forward carries the peer and the client message, Back the reply")
+{
+    const Bytes request = encoded(encodeRequest(buffer(), 5, GetRequest{ someId() }));
+    const Bytes owner = { 'e', 'x', 'e', ':', '/', 'b' };
+    Forward f{ 42, { owner, "/b", 1234, 1000, 0x1122334455667788 }, request };
+    const Bytes wire = encoded(encodeForward(buffer(), f));
+    CHECK(ByteView(wire).first(kHeaderSize).size() == kHeaderSize);
+    CHECK(copy(ByteView(wire).first(kHeaderSize)) == hex("0001 0000 2a000000"));
+    auto d = decodeForward(wire);
+    REQUIRE(d);
+    CHECK(d->conn == 42);
+    CHECK(copy(d->peer.owner) == owner);
+    CHECK(d->peer.exe == "/b");
+    CHECK(d->peer.pid == 1234);
+    CHECK(d->peer.uid == 1000);
+    CHECK(d->peer.cgroupId == 0x1122334455667788);
+    CHECK(copy(d->message) == request);
+    auto inner = decodeRequest(d->message);
+    REQUIRE(inner);
+    CHECK(std::get<GetRequest>(inner->request).id == someId());
+    // The client message is the rest of the packet (SOCK_SEQPACKET keeps the boundary), so a Forward cut
+    // inside it still decodes; the core's decodeRequest of the inner message refuses it then.
+    for (size_t n = 0; n < wire.size(); ++n) {
+        auto cut = decodeForward(ByteView(wire).first(n));
+        CHECK((!cut || !decodeRequest(cut->message)));
+    }
+
+    Forward bad = f;
+    bad.peer.owner = {};
+    CHECK_FALSE(encodeForward(buffer(), bad));
+    const Bytes longOwner(256, 'o');
+    bad.peer.owner = longOwner;
+    CHECK_FALSE(encodeForward(buffer(), bad));
+    const std::string longExe(kMaxExe + 1, 'x');
+    bad = f;
+    bad.peer.exe = longExe;
+    CHECK_FALSE(encodeForward(buffer(), bad));
+    bad = f;
+    bad.message = {};
+    CHECK_FALSE(encodeForward(buffer(), bad));
+    const std::string maxExe(kMaxExe, 'x');
+    const Bytes maxMessage(kMaxMessage, 0);
+    const Bytes maxOwner(255, 'o');
+    Forward biggest{ 1, { maxOwner, maxExe, 0, 0, 0 }, maxMessage };
+    CHECK(decodeForward(encoded(encodeForward(buffer(), biggest))));
+
+    const Bytes reply = encoded(encodeReply(buffer(), Op::Get, 5, GetReply{ view("v") }));
+    const Bytes back = encoded(encodeBack(buffer(), { 42, reply }));
+    auto b = decodeBack(back);
+    REQUIRE(b);
+    CHECK(b->conn == 42);
+    CHECK(copy(b->message) == reply);
+    CHECK_FALSE(decodeBack(wire)); // a Forward is not a Back
+    CHECK_FALSE(decodeForward(back));
+    CHECK_FALSE(encodeBack(buffer(), { 1, {} }));
+    CHECK(decodeBack(Bytes(kHeaderSize + kMaxMessage + 1)).error().code == Errc::TooLarge);
+}
+
+TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
+{
+    auto prompt = [](const Prompt &p) {
+        const ByteView bytes = keep(encoded(encodePrompt(buffer(), 3, p)));
+        auto d = decodePrompt(bytes);
+        REQUIRE(d);
+        CHECK(d->header.id == 3);
+        CHECK(encoded(encodePrompt(buffer(), 3, d->prompt)) == copy(bytes));
+        return d->prompt;
+    };
+    const auto u = std::get<UnlockPrompt>(prompt(UnlockPrompt{ 1, "main card", 5 }));
+    CHECK(u.custody == 1);
+    CHECK(u.label == "main card");
+    CHECK(u.tries == 5);
+    CHECK(std::get<UnlockPrompt>(prompt(UnlockPrompt{ 3, "", kTriesUnknown })).tries == kTriesUnknown);
+    const auto c = std::get<ConsentPrompt>(prompt(ConsentPrompt{ "/usr/bin/ksshaskpass", "key", 4 }));
+    CHECK(c.exe == "/usr/bin/ksshaskpass");
+    CHECK(c.op == 4);
+    CHECK_FALSE(std::get<StateNote>(prompt(StateNote{ false })).locked);
+
+    const Bytes pinAnswer = encoded(encodeAnswer(buffer(), 3, UnlockAnswer{ false, view("123456") }));
+    CHECK(pinAnswer == hex("0082 0000 03000000 00 00000000 01 06 313233343536"));
+    auto a = decodeAnswer(pinAnswer);
+    REQUIRE(a);
+    CHECK(a->header.type == kUnlockPrompt);
+    CHECK_FALSE(std::get<UnlockAnswer>(a->answer).cancelled);
+    CHECK(text(std::get<UnlockAnswer>(a->answer).pin) == "123456");
+    checkTruncations(pinAnswer, decodeAnswer);
+    auto cancel = decodeAnswer(encoded(encodeAnswer(buffer(), 3, UnlockAnswer{})));
+    REQUIRE(cancel);
+    CHECK(std::get<UnlockAnswer>(cancel->answer).cancelled);
+    for (Consent v : { Consent::Deny, Consent::AllowOnce, Consent::AllowUntilLock }) {
+        auto d = decodeAnswer(encoded(encodeAnswer(buffer(), 4, v)));
+        REQUIRE(d);
+        CHECK(d->header.type == kConsentPrompt);
+        CHECK(std::get<Consent>(d->answer) == v);
+    }
+    auto err = decodeAnswer(encoded(encodeAnswerError(buffer(), kConsentPrompt, 4, { Errc::Policy })));
+    REQUIRE(err);
+    REQUIRE(err->status);
+    CHECK(std::get<Consent>(err->answer) == Consent::Deny);
+
+    const std::string longPin(kMaxPin + 1, '1');
+    CHECK_FALSE(encodeAnswer(buffer(), 3, UnlockAnswer{ false, view(longPin) }));
+    CHECK_FALSE(encodeAnswer(buffer(), 3, UnlockAnswer{ false, {} }));
+    CHECK_FALSE(encodeAnswerError(buffer(), kStateNote, 1, { Errc::Policy })); // a note has no answer
+    CHECK_FALSE(encodeAnswer(buffer(), 4, static_cast<Consent>(3)));
+    CHECK_FALSE(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", -2 }));
+    Bytes consent = encoded(encodeAnswer(buffer(), 4, Consent::AllowOnce));
+    consent.back() = 3;
+    CHECK_FALSE(decodeAnswer(consent));
+    Bytes tries = encoded(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", 0 }));
+    tries[tries.size() - 2] = 0xfe; // -2
+    tries[tries.size() - 1] = 0xff;
+    CHECK_FALSE(decodePrompt(tries));
+    Bytes state = encoded(encodePrompt(buffer(), 1, StateNote{}));
+    state.back() = 2;
+    CHECK_FALSE(decodePrompt(state));
+    CHECK_FALSE(decodePrompt(pinAnswer)); // an answer is not a prompt
+    CHECK_FALSE(decodeAnswer(encoded(encodePrompt(buffer(), 1, StateNote{}))));
+}

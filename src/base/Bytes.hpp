@@ -72,4 +72,30 @@ private:
     Bytes m_data;
 };
 
+// Little-endian writer into a fixed buffer the caller owns (a SecureBuffer when the message carries a
+// secret). Writing past the end fails it for good, as Reader does; check ok() before using size().
+class SpanWriter
+{
+public:
+    explicit SpanWriter(std::span<uint8_t> out) : m_out(out) { }
+
+    void u8(uint8_t v) { put(v, 1); }
+    void u16(uint16_t v) { put(v, 2); }
+    void u32(uint32_t v) { put(v, 4); }
+    void u64(uint64_t v) { put(v, 8); }
+    void bytes(ByteView data);
+
+    void fail() { m_failed = true; }
+    bool ok() const { return !m_failed; }
+    size_t size() const { return m_pos; }
+    ByteView written() const { return m_out.first(m_pos); }
+
+private:
+    void put(uint64_t v, size_t n);
+
+    std::span<uint8_t> m_out;
+    size_t m_pos = 0;
+    bool m_failed = false;
+};
+
 } // namespace bsecret
