@@ -11,6 +11,13 @@ endfunction()
 bsecret_test(bsecret-test-base BytesTests.cpp SecureArenaTests.cpp)
 target_link_libraries(bsecret-test-base PRIVATE bsecret_base)
 
+# The exec'd peer of the identity tests (not a test itself: blade-test.sh runs bsecret-test-*).
+add_executable(bsecret-peer-helper PeerHelper.cpp)
+bsecret_test(bsecret-test-identity IdentityTests.cpp)
+target_link_libraries(bsecret-test-identity PRIVATE bsecret_identity)
+target_compile_definitions(bsecret-test-identity PRIVATE BSECRET_TEST_PEER="$<TARGET_FILE:bsecret-peer-helper>")
+add_dependencies(bsecret-test-identity bsecret-peer-helper)
+
 bsecret_test(bsecret-test-crypto CryptoTests.cpp)
 target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 

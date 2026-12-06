@@ -15,5 +15,6 @@ find "$build/tests" -maxdepth 1 -type f -name 'bsecret-*' -perm -u+x -exec insta
 cp -r "$src/tests/apdu" /tmp/bsecret-test/ && chmod -R a+rX /tmp/bsecret-test/apdu
 for t in /tmp/bsecret-test/bsecret-test-*; do
     echo "=== $(basename "$t") as bogdan"
-    (cd /tmp && runuser -u bogdan -- env BSECRET_TEST_DATA=/tmp/bsecret-test/apdu "$t")
+    (cd /tmp && runuser -u bogdan -- env BSECRET_TEST_DATA=/tmp/bsecret-test/apdu \
+        BSECRET_TEST_PEER=/tmp/bsecret-test/bsecret-peer-helper "$t")
 done

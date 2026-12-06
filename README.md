@@ -44,6 +44,7 @@ reset, PIN tries again) as `bogdan` in a logind seat session, and records it aga
 | Directory | What | May use |
 |---|---|---|
 | `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed) | libc |
+| `src/identity` | the peer of a connected AF_UNIX socket from the kernel (`SO_PEERPIDFD`, `PIDFD_GET_INFO`, exe through the pidfd) and its owner id `exe:<path>` | libc |
 | `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, Argon2id, BLAKE2b MAC, padding, P-256 checks and ephemeral ECDH | the only user of libsodium and libcrypto |
 | `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |

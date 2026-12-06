@@ -9,6 +9,10 @@ add_library(bsecret_base STATIC
     base/SecureArena.cpp base/SecureArena.hpp)
 target_include_directories(bsecret_base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Peer identity from the kernel (SO_PEERPIDFD, PIDFD_GET_INFO); libc only.
+add_library(bsecret_identity STATIC identity/Identity.cpp identity/Identity.hpp)
+target_link_libraries(bsecret_identity PUBLIC bsecret_base)
+
 # The only library that may include sodium.h or openssl/*.
 add_library(bsecret_crypto STATIC
     crypto/Crypto.hpp
