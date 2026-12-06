@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Only src/crypto may use libsodium and libcrypto.
+# Only src/crypto may use libsodium and libcrypto; only src/custody/piv uses libpcsclite.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(sodium REQUIRED IMPORTED_TARGET libsodium>=1.0.18)
+pkg_check_modules(pcsclite REQUIRED IMPORTED_TARGET libpcsclite)
 find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 
 # SafeCpp: the installed package, else the tagged release from GitHub.

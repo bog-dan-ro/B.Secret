@@ -29,6 +29,11 @@ the secure arena's limits.
 On the Sun Blade: `tools/sync-blade.sh` copies the tree to `/root/src/B.Secret`, builds it with
 ninja and runs the tests as root and again as `bogdan` (`tools/blade-test.sh`).
 
+The PIV tests replay `tests/apdu/slot82-roundtrip.txt`, sessions recorded with the test card.
+`tools/sync-blade.sh tools/blade-piv-live.sh [--readonly]` repeats the live round trip
+(`bsecret-piv-live`: read the slot key, wrap, PIN tries, VERIFY + GENERAL AUTHENTICATE with a card
+reset, PIN tries again) as `bogdan` in a logind seat session, and records it again.
+
 ## Layout
 
 | Directory | What | May use |
@@ -37,6 +42,7 @@ ninja and runs the tests as root and again as `bogdan` (`tools/blade-test.sh`).
 | `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, Argon2id, BLAKE2b MAC, padding, P-256 checks and ephemeral ECDH | the only user of libsodium and libcrypto |
 | `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
+| `src/custody/piv` | PIV card custody (retired slots 82–95 only) over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
 | `fuzz` | libFuzzer target for the vault parsers (`fuzz/run.sh BUILD_DIR [SECONDS]`) | host only |
 
 ## License

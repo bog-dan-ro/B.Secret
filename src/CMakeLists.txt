@@ -27,3 +27,9 @@ add_library(bsecret_custody STATIC
     custody/Recovery.cpp custody/Recovery.hpp)
 target_link_libraries(bsecret_custody PUBLIC bsecret_vault)
 
+# The PIV card custody; libpcsclite only here.
+add_library(bsecret_piv STATIC
+    custody/piv/ApduTransport.hpp
+    custody/piv/PcscTransport.cpp custody/piv/PcscTransport.hpp
+    custody/piv/Piv.cpp custody/piv/Piv.hpp)
+target_link_libraries(bsecret_piv PUBLIC bsecret_vault PkgConfig::pcsclite)

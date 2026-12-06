@@ -17,3 +17,13 @@ target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 bsecret_test(bsecret-test-vault VaultTests.cpp CustodyTests.cpp)
 target_link_libraries(bsecret-test-vault PRIVATE bsecret_custody)
 
+add_library(bsecret_transcript STATIC Hex.hpp Transcript.cpp Transcript.hpp)
+target_link_libraries(bsecret_transcript PUBLIC bsecret_piv)
+
+bsecret_test(bsecret-test-piv PivTests.cpp)
+target_link_libraries(bsecret-test-piv PRIVATE bsecret_transcript)
+target_compile_definitions(bsecret-test-piv PRIVATE BSECRET_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/apdu")
+
+# The live card round trip: run by hand (tools/blade-piv-live.sh), not by ctest.
+add_executable(bsecret-piv-live PivLive.cpp)
+target_link_libraries(bsecret-piv-live PRIVATE bsecret_transcript)

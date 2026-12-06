@@ -15,6 +15,11 @@ enum class Errc : uint8_t {
     AuthFailed, // a MAC or AEAD tag did not verify: wrong key or tampered data
     NotFound, // no such secret, or no recipient of the wanted kind
     Busy, // the vault is locked by another writer
+    Transport, // the PC/SC layer failed; detail = its return code
+    CardStatus, // the card answered an unexpected status word; detail = SW1 SW2
+    PinRefused, // VERIFY failed; detail = tries left
+    PinBlocked, // no PIN tries left
+    Policy, // refused by a safety rule, e.g. the PIN counter changed since the prompt
 };
 
 struct Error

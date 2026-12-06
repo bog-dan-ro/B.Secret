@@ -22,6 +22,16 @@ const char *errorText(Errc code)
         return "not found";
     case Errc::Busy:
         return "locked by another writer";
+    case Errc::Transport:
+        return "smart card transport failed";
+    case Errc::CardStatus:
+        return "unexpected card status";
+    case Errc::PinRefused:
+        return "wrong PIN";
+    case Errc::PinBlocked:
+        return "PIN blocked";
+    case Errc::Policy:
+        return "refused by policy";
     }
     return "unknown error";
 }
