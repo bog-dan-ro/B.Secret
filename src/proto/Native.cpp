@@ -47,6 +47,23 @@ void body(SpanWriter &out, const HmacRequest &r)
     id(out, r.id);
     wire::blob32(out, r.data, kMaxValue);
 }
+void body(SpanWriter &out, const EnrolRequest &r)
+{
+    if (r.recipients.empty() || r.recipients.size() > kMaxEnrol)
+        return out.fail();
+    out.u8(static_cast<uint8_t>(r.recipients.size()));
+    for (const WantedRecipient &w : r.recipients) {
+        out.u16(w.type);
+        if (w.type == kCustodyPiv) {
+            if (w.label.size() > kMaxCustodyLabel)
+                return out.fail();
+            out.u8(w.slot);
+            wire::str8(out, w.label);
+        } else if (w.type != kCustodyTpm && w.type != kCustodyPassphrase && w.type != kCustodyRecovery) {
+            return out.fail();
+        }
+    }
+}
 void body(SpanWriter &out, const DeriveRequest &r)
 {
     id(out, r.id);
@@ -91,6 +108,26 @@ Result<Request> readRequest(Op op, Reader &in)
         HmacRequest r;
         r.id = wire::secretId(in);
         r.data = wire::blob32(in, kMaxValue);
+        return r;
+    }
+    case Op::Enrol: {
+        EnrolRequest r;
+        const uint8_t count = in.u8();
+        if (count < 1 || count > kMaxEnrol)
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            WantedRecipient w;
+            w.type = in.u16();
+            if (w.type == kCustodyPiv) {
+                w.slot = in.u8();
+                w.label = wire::str8(in);
+                if (w.label.size() > kMaxCustodyLabel)
+                    in.fail();
+            } else if (w.type != kCustodyTpm && w.type != kCustodyPassphrase && w.type != kCustodyRecovery) {
+                in.fail();
+            }
+            r.recipients.push_back(w);
+        }
         return r;
     }
     case Op::Derive: {
@@ -148,6 +185,7 @@ bool answers(Op op, const ReplyBody &body)
         return std::holds_alternative<DeriveReply>(body);
     case Op::Delete:
     case Op::Lock:
+    case Op::Enrol:
         return std::holds_alternative<EmptyReply>(body);
     }
     return false;
@@ -228,6 +266,7 @@ ReplyBody readReplyBody(Op op, Reader &in)
     }
     case Op::Delete:
     case Op::Lock:
+    case Op::Enrol:
         return EmptyReply{};
     }
     in.fail();
@@ -236,15 +275,16 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Lock);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Enrol);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Lock));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Enrol));
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Lock) - 1, Request>, LockRequest>);
+static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Enrol) - 1, Request>, EnrolRequest>);
 
 Op opOf(const Request &request)
 {

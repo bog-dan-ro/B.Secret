@@ -44,6 +44,8 @@ struct Seen
     int tries = 0;
     std::string exe, label;
     bool locked = false;
+    std::vector<uint16_t> items; // ConfirmEnrol: the custodies proposed
+    std::string text; // ShowSecret: what B.QS was asked to show
 };
 struct Scripted
 {
@@ -129,8 +131,17 @@ private:
                         } else if constexpr (std::is_same_v<T, ConsentPrompt>) {
                             s.exe = p.exe;
                             s.label = p.label;
-                        } else {
+                        } else if constexpr (std::is_same_v<T, StateNote>) {
                             s.locked = p.locked;
+                        } else if constexpr (std::is_same_v<T, ConfirmEnrolPrompt>) {
+                            s.exe = p.exe;
+                            for (const EnrolItem &i : p.items)
+                                s.items.push_back(i.custody);
+                        } else if constexpr (std::is_same_v<T, NewSecretPrompt>) {
+                            s.custody = p.custody;
+                        } else {
+                            s.custody = p.custody;
+                            s.text = p.text;
                         }
                     },
                     prompt->prompt);
@@ -148,10 +159,10 @@ private:
             Result<ByteView> reply = fail(Errc::Policy);
             if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
                 reply = encodeAnswerError(out, s.type, prompt->header.id, { Errc::Policy });
-            else if (s.type == kConsentPrompt)
-                reply = encodeAnswer(out, prompt->header.id, next->consent.value_or(Consent::Deny));
+            else if (!takesSecret(s.type))
+                reply = encodeAnswer(out, s.type, prompt->header.id, next->consent.value_or(Consent::Deny));
             else
-                reply = encodeAnswer(out, prompt->header.id, UnlockAnswer{ next->cancel, view(next->pin) });
+                reply = encodeAnswer(out, s.type, prompt->header.id, UnlockAnswer{ next->cancel, view(next->pin) });
             if (!reply || send(m_fd.get(), reply->data(), reply->size(), MSG_NOSIGNAL) < 0)
                 return;
         }

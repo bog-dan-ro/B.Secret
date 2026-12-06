@@ -9,15 +9,20 @@ namespace bsecret::core {
 Result<std::unique_ptr<Prompter>> Prompter::create(Fd fd)
 {
     auto rx = secureArena().allocate(proto::kMaxMessage);
-    if (!rx)
-        return std::unexpected(rx.error());
-    return std::unique_ptr<Prompter>(new Prompter(std::move(fd), std::move(*rx)));
+    auto tx = secureArena().allocate(proto::kMaxMessage);
+    if (!rx || !tx)
+        return fail(Errc::ArenaFull);
+    return std::unique_ptr<Prompter>(new Prompter(std::move(fd), std::move(*rx), std::move(*tx)));
 }
 
 Result<void> Prompter::send(ByteView message)
 {
-    if (::send(m_fd.get(), message.data(), message.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(message.size()))
-        return fail(Errc::System, errno);
+    const bool sent =
+            ::send(m_fd.get(), message.data(), message.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(message.size());
+    const int error = errno;
+    bsecret::wipe(m_tx.span().first(message.size()));
+    if (!sent)
+        return fail(Errc::System, error);
     return {};
 }
 
@@ -26,7 +31,7 @@ Result<proto::Answer> Prompter::ask(const proto::Prompt &prompt)
     if (std::holds_alternative<proto::StateNote>(prompt))
         return fail(Errc::Malformed); // a note has no answer: note()
     const uint32_t id = m_next++;
-    auto message = proto::encodePrompt(m_tx, id, prompt);
+    auto message = proto::encodePrompt(m_tx.span(), id, prompt);
     if (!message)
         return std::unexpected(message.error());
     if (auto sent = send(*message); !sent)
@@ -46,9 +51,7 @@ Result<proto::Answer> Prompter::ask(const proto::Prompt &prompt)
     auto answer = proto::decodeAnswer(ByteView(m_rx.data(), static_cast<size_t>(n)));
     if (!answer)
         return std::unexpected(answer.error());
-    const uint16_t type =
-            std::holds_alternative<proto::UnlockPrompt>(prompt) ? proto::kUnlockPrompt : proto::kConsentPrompt;
-    if (answer->header.id != id || answer->header.type != type)
+    if (answer->header.id != id || answer->header.type != proto::typeOf(prompt))
         return fail(Errc::Malformed);
     if (answer->status)
         return std::unexpected(*answer->status);
@@ -57,7 +60,7 @@ Result<proto::Answer> Prompter::ask(const proto::Prompt &prompt)
 
 void Prompter::note(bool locked)
 {
-    if (auto message = proto::encodePrompt(m_tx, 0, proto::StateNote{ locked }))
+    if (auto message = proto::encodePrompt(m_tx.span(), 0, proto::StateNote{ locked }))
         (void)send(*message);
 }
 

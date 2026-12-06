@@ -13,6 +13,14 @@ constexpr size_t kMaxValue = 60 * 1024;
 constexpr size_t kMacSize = 32;
 constexpr size_t kMaxDerived = 64;
 
+// The vault's recipient types (vault/Recipient.hpp), as Enrol names them.
+constexpr uint16_t kCustodyPiv = 1;
+constexpr uint16_t kCustodyTpm = 3;
+constexpr uint16_t kCustodyPassphrase = 4;
+constexpr uint16_t kCustodyRecovery = 5;
+constexpr size_t kMaxEnrol = 16;
+constexpr size_t kMaxCustodyLabel = 64;
+
 enum class Op : uint16_t {
     Status = 1,
     Store = 2,
@@ -22,6 +30,7 @@ enum class Op : uint16_t {
     Hmac = 6,
     Derive = 7,
     Lock = 8,
+    Enrol = 9,
 };
 
 // Requests.
@@ -64,8 +73,19 @@ struct DeriveRequest
 struct LockRequest
 {
 };
+// Creates the vault (only when there is none), with these recipients in this order.
+struct WantedRecipient
+{
+    uint16_t type = 0; // kCustody*
+    uint8_t slot = 0; // PIV only: a retired slot 0x82..0x95
+    std::string_view label; // PIV only: <= kMaxCustodyLabel
+};
+struct EnrolRequest
+{
+    std::vector<WantedRecipient> recipients; // 1..kMaxEnrol
+};
 using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
-                             DeriveRequest, LockRequest>;
+                             DeriveRequest, LockRequest, EnrolRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -76,7 +96,7 @@ struct DecodedRequest
 };
 Result<DecodedRequest> decodeRequest(ByteView message);
 
-// Reply bodies, one per operation (Delete and Lock have none).
+// Reply bodies, one per operation (Delete, Lock and Enrol have none).
 struct StatusReply
 {
     bool locked = true;

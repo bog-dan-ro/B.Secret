@@ -8,7 +8,6 @@
 #include "proto/Prompt.hpp"
 
 #include <memory>
-#include <vector>
 
 namespace bsecret::core {
 
@@ -17,7 +16,7 @@ class Prompter
 public:
     static Result<std::unique_ptr<Prompter>> create(Fd fd);
 
-    // Sends an Unlock or Consent prompt and waits for B.QS's answer to it. A PIN in the answer is a
+    // Sends a prompt (not a State note) and waits for B.QS's answer to it. A PIN in the answer is a
     // view into the receive buffer: valid until wipe() or the next ask(). B.QS answering with a status
     // (it cannot show the prompt) is returned as that error.
     Result<proto::Answer> ask(const proto::Prompt &prompt);
@@ -27,12 +26,13 @@ public:
     void wipe();
 
 private:
-    Prompter(Fd fd, SecureBuffer rx) : m_fd(std::move(fd)), m_rx(std::move(rx)) { }
+    Prompter(Fd fd, SecureBuffer rx, SecureBuffer tx)
+        : m_fd(std::move(fd)), m_rx(std::move(rx)), m_tx(std::move(tx)) { }
     Result<void> send(ByteView message);
 
     Fd m_fd;
     SecureBuffer m_rx;
-    std::vector<uint8_t> m_tx = std::vector<uint8_t>(proto::kMaxMessage); // prompts carry no secrets
+    SecureBuffer m_tx; // ShowSecret carries the recovery key
     uint32_t m_next = 1;
 };
 

@@ -299,7 +299,7 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK(c.op == 4);
     CHECK_FALSE(std::get<StateNote>(prompt(StateNote{ false })).locked);
 
-    const Bytes pinAnswer = encoded(encodeAnswer(buffer(), 3, UnlockAnswer{ false, view("123456") }));
+    const Bytes pinAnswer = encoded(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, view("123456") }));
     CHECK(pinAnswer == hex("0082 0000 03000000 00 00000000 01 06 313233343536"));
     auto a = decodeAnswer(pinAnswer);
     REQUIRE(a);
@@ -307,11 +307,11 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK_FALSE(std::get<UnlockAnswer>(a->answer).cancelled);
     CHECK(text(std::get<UnlockAnswer>(a->answer).pin) == "123456");
     checkTruncations(pinAnswer, decodeAnswer);
-    auto cancel = decodeAnswer(encoded(encodeAnswer(buffer(), 3, UnlockAnswer{})));
+    auto cancel = decodeAnswer(encoded(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{})));
     REQUIRE(cancel);
     CHECK(std::get<UnlockAnswer>(cancel->answer).cancelled);
     for (Consent v : { Consent::Deny, Consent::AllowOnce, Consent::AllowUntilLock }) {
-        auto d = decodeAnswer(encoded(encodeAnswer(buffer(), 4, v)));
+        auto d = decodeAnswer(encoded(encodeAnswer(buffer(), kConsentPrompt, 4, v)));
         REQUIRE(d);
         CHECK(d->header.type == kConsentPrompt);
         CHECK(std::get<Consent>(d->answer) == v);
@@ -322,12 +322,12 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK(std::get<Consent>(err->answer) == Consent::Deny);
 
     const std::string longPin(kMaxPin + 1, '1');
-    CHECK_FALSE(encodeAnswer(buffer(), 3, UnlockAnswer{ false, view(longPin) }));
-    CHECK_FALSE(encodeAnswer(buffer(), 3, UnlockAnswer{ false, {} }));
+    CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, view(longPin) }));
+    CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, {} }));
     CHECK_FALSE(encodeAnswerError(buffer(), kStateNote, 1, { Errc::Policy })); // a note has no answer
-    CHECK_FALSE(encodeAnswer(buffer(), 4, static_cast<Consent>(3)));
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 4, static_cast<Consent>(3)));
     CHECK_FALSE(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", -2 }));
-    Bytes consent = encoded(encodeAnswer(buffer(), 4, Consent::AllowOnce));
+    Bytes consent = encoded(encodeAnswer(buffer(), kConsentPrompt, 4, Consent::AllowOnce));
     consent.back() = 3;
     CHECK_FALSE(decodeAnswer(consent));
     Bytes tries = encoded(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", 0 }));
@@ -339,4 +339,74 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK_FALSE(decodePrompt(state));
     CHECK_FALSE(decodePrompt(pinAnswer)); // an answer is not a prompt
     CHECK_FALSE(decodeAnswer(encoded(encodePrompt(buffer(), 1, StateNote{}))));
+}
+
+TEST_CASE("Enrol: the wanted recipients round trip; count, type and label bounds")
+{
+    const EnrolRequest want{
+        { { kCustodyPiv, 0x82, "main card" }, { kCustodyRecovery, 0, {} }, { kCustodyPassphrase, 0, {} } }
+    };
+    const auto e = std::get<EnrolRequest>(roundTrip(want));
+    REQUIRE(e.recipients.size() == 3);
+    CHECK(e.recipients[0].type == kCustodyPiv);
+    CHECK(e.recipients[0].slot == 0x82);
+    CHECK(e.recipients[0].label == "main card");
+    CHECK(e.recipients[1].type == kCustodyRecovery);
+    CHECK(e.recipients[2].type == kCustodyPassphrase);
+    CHECK(encoded(encodeRequest(buffer(), 1, EnrolRequest{ { { kCustodyTpm, 0, {} } } }))
+          == hex("0900 0000 01000000 01 0300"));
+    CHECK(encodeReply(buffer(), Op::Enrol, 1, EmptyReply{}));
+
+    CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{}));
+    CHECK_FALSE(
+            encodeRequest(buffer(), 1, EnrolRequest{ std::vector<WantedRecipient>(17, { kCustodyRecovery, 0, {} }) }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{ { { 2, 0, {} } } })); // P-384: no custody to enrol
+    const std::string longLabel(kMaxCustodyLabel + 1, 'l');
+    CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{ { { kCustodyPiv, 0x82, longLabel } } }));
+    Bytes count = hex("0900 0000 01000000 00");
+    CHECK_FALSE(decodeRequest(count));
+    Bytes unknown = hex("0900 0000 01000000 01 0700");
+    CHECK_FALSE(decodeRequest(unknown));
+    checkTruncations(encoded(encodeRequest(buffer(), 1, want)), decodeRequest);
+}
+
+TEST_CASE("Enrolment prompts and their answers; an answer must fit its prompt")
+{
+    auto prompt = [](const Prompt &p) {
+        const ByteView bytes = keep(encoded(encodePrompt(buffer(), 5, p)));
+        auto d = decodePrompt(bytes);
+        REQUIRE(d);
+        CHECK(d->header.type == typeOf(p));
+        CHECK(encoded(encodePrompt(buffer(), 5, d->prompt)) == copy(bytes));
+        return d->prompt;
+    };
+    const auto c = std::get<ConfirmEnrolPrompt>(
+            prompt(ConfirmEnrolPrompt{ "/usr/bin/bsecret", { { 1, "card" }, { 5, "" } } }));
+    CHECK(c.exe == "/usr/bin/bsecret");
+    REQUIRE(c.items.size() == 2);
+    CHECK(c.items[0].custody == 1);
+    CHECK(c.items[0].label == "card");
+    CHECK(std::get<NewSecretPrompt>(prompt(NewSecretPrompt{ 4 })).custody == 4);
+    const auto sh = std::get<ShowSecretPrompt>(prompt(ShowSecretPrompt{ 5, "AAAQ-EAYE-AUDA-OCAJ-BIFQ-YDIO-B4" }));
+    CHECK(sh.text == "AAAQ-EAYE-AUDA-OCAJ-BIFQ-YDIO-B4");
+    CHECK_FALSE(encodePrompt(buffer(), 1, ConfirmEnrolPrompt{ "x", {} }));
+
+    CHECK(takesSecret(kUnlockPrompt));
+    CHECK(takesSecret(kNewSecretPrompt));
+    CHECK_FALSE(takesSecret(kConfirmEnrolPrompt));
+    CHECK_FALSE(takesSecret(kShowSecretPrompt));
+    auto secret = decodeAnswer(
+            keep(encoded(encodeAnswer(buffer(), kNewSecretPrompt, 6, UnlockAnswer{ false, view("pass") }))));
+    REQUIRE(secret);
+    CHECK(secret->header.type == kNewSecretPrompt);
+    CHECK(text(std::get<UnlockAnswer>(secret->answer).pin) == "pass");
+    for (uint16_t type : { kConfirmEnrolPrompt, kShowSecretPrompt }) {
+        auto yes = decodeAnswer(encoded(encodeAnswer(buffer(), type, 6, Consent::AllowOnce)));
+        REQUIRE(yes);
+        CHECK(yes->header.type == type);
+        CHECK(std::get<Consent>(yes->answer) == Consent::AllowOnce);
+    }
+    CHECK_FALSE(encodeAnswer(buffer(), kNewSecretPrompt, 1, Consent::AllowOnce)); // a secret is due
+    CHECK_FALSE(encodeAnswer(buffer(), kShowSecretPrompt, 1, UnlockAnswer{})); // a yes/no is due
+    CHECK_FALSE(encodeAnswer(buffer(), kStateNote, 1, Consent::AllowOnce));
 }

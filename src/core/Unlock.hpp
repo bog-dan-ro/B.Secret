@@ -6,6 +6,7 @@
 #pragma once
 
 #include "Prompter.hpp"
+#include "custody/Passphrase.hpp"
 #include "custody/piv/ApduTransport.hpp"
 #include "vault/Vault.hpp"
 
@@ -18,6 +19,7 @@ struct Custodies
 {
     piv::ApduTransport *card = nullptr; // null: no card reader, PIV recipients are skipped
     std::optional<std::string> tpm; // a TCTI ("" = the TSS default); none: TPM recipients are skipped
+    custody::Argon2Params argon2; // for a passphrase recipient made at enrolment (E3: the format default)
 };
 
 // Errc::Policy when every recipient was cancelled or unusable; a prompt channel error as it came.

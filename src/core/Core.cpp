@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Core.hpp"
 
+#include "Enrol.hpp"
+
 #include "identity/Identity.hpp"
 #include "vault/VaultFile.hpp"
 
@@ -148,6 +150,8 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
         lock();
         return proto::encodeReply(m_reply.span(), proto::Op::Lock, h.id, proto::EmptyReply{});
     }
+    if (const auto *e = std::get_if<proto::EnrolRequest>(&request))
+        return enrol(peer, h, *e);
     if (auto unlocked = unlock(); !unlocked)
         return std::unexpected(unlocked.error());
     return std::visit(Overload{
@@ -327,6 +331,29 @@ Result<ByteView> Core::derive(const proto::Peer &peer, const proto::Header &h, c
         return std::unexpected(key.error());
     crypto::hkdf(key->span(), value->span(), {}, r.info);
     return proto::encodeReply(m_reply.span(), proto::Op::Derive, h.id, proto::DeriveReply{ key->span() });
+}
+
+// E1: only when there is no vault yet.
+Result<ByteView> Core::enrol(const proto::Peer &peer, const proto::Header &h, const proto::EnrolRequest &r)
+{
+    if (!locked())
+        return fail(Errc::Policy);
+    if (auto existing = vault::readVaultFile(m_dir); existing)
+        return fail(Errc::Policy);
+    else if (existing.error().code != Errc::NotFound)
+        return std::unexpected(existing.error());
+    auto enrolled = enrolVault(r, peer.exe, *m_prompter, m_custodies);
+    if (!enrolled)
+        return std::unexpected(enrolled.error());
+    auto bytes = vault::writeVault(enrolled->vault, enrolled->master.span().first<crypto::kKeySize>());
+    if (!bytes)
+        return std::unexpected(bytes.error());
+    if (auto written = vault::writeVaultFile(m_dir, *bytes); !written)
+        return std::unexpected(written.error());
+    m_master = std::move(enrolled->master);
+    m_vault = std::move(enrolled->vault);
+    m_prompter->note(false);
+    return proto::encodeReply(m_reply.span(), proto::Op::Enrol, h.id, proto::EmptyReply{});
 }
 
 } // namespace bsecret::core

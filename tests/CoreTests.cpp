@@ -43,7 +43,8 @@ struct Rig
         bqs = std::make_unique<FakeBqs>(Fd(fds[1]));
         auto prompter = core::Prompter::create(Fd(fds[0]));
         REQUIRE(prompter);
-        auto c = core::Core::open(vault.dir, std::move(*prompter), {});
+        // The cheapest Argon2id for a passphrase made at enrolment: the blade runs these tests too.
+        auto c = core::Core::open(vault.dir, std::move(*prompter), { nullptr, std::nullopt, { 1, 8 } });
         REQUIRE(c);
         core = std::move(*c);
     }
@@ -335,4 +336,76 @@ TEST_CASE("A failed write leaves the vault in memory and on disk as it was")
     REQUIRE(items.size() == 1);
     CHECK(items[0].id == kept);
     CHECK(rig.vault.reopen().entries.size() == 1);
+}
+
+TEST_CASE("Enrol creates the vault: B.QS confirms the set, shows the recovery key, takes the new passphrase")
+{
+    Rig rig(false);
+    rig.bqs->answer({ consent(Consent::AllowOnce), consent(Consent::AllowOnce), pin("new passphrase") });
+    const auto r = rig.call(EnrolRequest{ { { kCustodyRecovery, 0, {} }, { kCustodyPassphrase, 0, {} } } });
+    REQUIRE_FALSE(r.status);
+    CHECK_FALSE(rig.core->locked());
+    const auto seen = rig.bqs->seen(4);
+    REQUIRE(seen.size() == 4);
+    CHECK(seen[0].type == kConfirmEnrolPrompt);
+    CHECK(seen[0].exe == kA.exe);
+    CHECK(seen[0].items == std::vector<uint16_t>{ vault::kTypeRecovery, vault::kTypePassphrase });
+    CHECK(seen[1].type == kShowSecretPrompt);
+    CHECK(seen[1].custody == vault::kTypeRecovery);
+    CHECK(seen[1].text.size() == custody::kRecoveryTextSize); // "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX"
+    CHECK(seen[2].type == kNewSecretPrompt);
+    CHECK(seen[2].custody == vault::kTypePassphrase);
+    CHECK((seen[3].type == kStateNote && !seen[3].locked));
+
+    // The file: both recipients, in the order asked; the shown key and the typed passphrase open it.
+    auto file = vault::readVaultFile(rig.vault.dir);
+    REQUIRE(file);
+    auto outer = vault::readOuter(*file);
+    REQUIRE(outer);
+    REQUIRE(outer->recipients.size() == 2);
+    auto key = custody::parseRecoveryKey(view(seen[1].text));
+    REQUIRE(key);
+    auto m1 = custody::recoveryUnwrap(key->span(), outer->recipients[0], outer->header.id);
+    auto m2 = custody::passphraseUnwrap(view("new passphrase"), outer->recipients[1], outer->header.id);
+    REQUIRE(m1);
+    REQUIRE(m2);
+    CHECK(crypto::equal(m1->span(), m2->span()));
+    CHECK(vault::parsePassphrase(outer->recipients[1])->memKiB == 8); // the cost the core was given
+
+    // Unlocked: storing needs no prompt; after Lock the shown key unlocks it.
+    rig.bqs->clear();
+    rig.store("first", "1");
+    CHECK(rig.bqs->seen().empty());
+    CHECK_FALSE(rig.call(LockRequest{}).status);
+    rig.bqs->answer({ pin(seen[1].text) });
+    CHECK(std::get<SearchReply>(rig.call(SearchRequest{}).body).items.size() == 1);
+}
+
+TEST_CASE("Enrol refuses: an existing vault, a duplicate, a custody this machine lacks; any no writes nothing")
+{
+    {
+        Rig rig; // a vault exists
+        CHECK(rig.callError(EnrolRequest{ { { kCustodyRecovery, 0, {} } } }) == Errc::Policy);
+        CHECK(rig.bqs->seen().empty());
+    }
+    Rig rig(false);
+    auto noVault = [&] { return vault::readVaultFile(rig.vault.dir).error().code == Errc::NotFound; };
+    CHECK(rig.callError(EnrolRequest{ { { kCustodyRecovery, 0, {} }, { kCustodyRecovery, 0, {} } } })
+          == Errc::Malformed);
+    CHECK(rig.callError(EnrolRequest{ { { kCustodyPiv, 0x82, "a" }, { kCustodyPiv, 0x82, "b" } } }) == Errc::Malformed);
+    CHECK(rig.callError(EnrolRequest{ { { kCustodyPiv, 0x9A, "signature slot" } } }) == Errc::Malformed);
+    CHECK(rig.callError(EnrolRequest{ { { kCustodyPiv, 0x82, "card" } } }) == Errc::Unsupported); // no reader
+    CHECK(rig.callError(EnrolRequest{ { { kCustodyTpm, 0, {} } } }) == Errc::Unsupported); // no TPM configured
+    CHECK(rig.bqs->seen().empty()); // refused before anything is shown
+
+    const EnrolRequest both{ { { kCustodyRecovery, 0, {} }, { kCustodyPassphrase, 0, {} } } };
+    rig.bqs->answer({ consent(Consent::Deny) }); // the set is declined
+    CHECK(rig.callError(both) == Errc::Policy);
+    rig.bqs->answer({ consent(Consent::AllowOnce), consent(Consent::Deny) }); // the key not written down
+    CHECK(rig.callError(both) == Errc::Policy);
+    rig.bqs->answer({ consent(Consent::AllowOnce), consent(Consent::AllowOnce), cancel() }); // no passphrase
+    CHECK(rig.callError(both) == Errc::Policy);
+    CHECK(noVault());
+    CHECK(rig.core->locked());
+    CHECK(rig.bqs->unanswered() == 0);
 }

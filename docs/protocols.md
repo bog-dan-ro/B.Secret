@@ -42,6 +42,7 @@ caller's own entries only.
 | 6 Hmac | `id`, data `blob32` (≤ 60 KiB) | 32 bytes: HMAC-SHA256(key = the secret's value, data) |
 | 7 Derive | `id`, info (`u16` length ‖ bytes), length `u8` (1…64) | key: `u8` length (1…64) ‖ HKDF-SHA256(IKM = the value, empty salt, info) |
 | 8 Lock | — | — |
+| 9 Enrol | `u8` count (1…16) × wanted recipient: type `u16` (1 PIV, 3 TPM, 4 passphrase, 5 recovery key), then for PIV only: slot `u8` (0x82…0x95), label `str8` (≤ 64) | — |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -49,6 +50,12 @@ caller's own entries only.
   with 0 it always adds an entry.
 - `Get` is a raw release: the core asks for consent per the entry's policy (always, for unconfined
   programs). `Hmac` and `Derive` are Tier 0: the value never leaves the core.
+- `Enrol` creates the vault, only when there is none (`Policy` otherwise), with the recipients in the
+  order given (the order the core later tries them in). A duplicate custody or slot is `Malformed`; a
+  custody this machine lacks (no card reader, no TPM) `Unsupported`. B.QS confirms the set, takes a
+  new TPM PIN or passphrase, and shows the generated recovery key (§3); a no or a cancel at any step
+  answers `Policy` and writes nothing. Afterwards the vault is unlocked. The passphrase recipient
+  gets the format's default Argon2id cost (ops 3, 256 MiB).
 - A request that needs the master while the vault is locked waits for the unlock prompt; a cancelled
   prompt answers `Policy`. `Lock` wipes the master.
 
@@ -73,6 +80,9 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | `0x0200` Unlock | custody `u16` (recipient type), label `str8`, tries `i16` (−1 = unknown) | `u8` 0 = cancelled, or 1 followed by the PIN: `u8` length (1…64) ‖ bytes |
 | `0x0201` Consent | exe `str16`, label `str16`, operation `u8` (a native type) | `u8`: 0 deny, 1 allow once, 2 allow until lock |
 | `0x0202` State | `locked u8` (0/1) | none: a notification (header `id` 0) |
+| `0x0203` ConfirmEnrol | exe `str16`, `u8` count (1…16) × (custody `u16`, label `str8`) | `u8` as Consent: 0 no, else yes |
+| `0x0204` NewSecret | custody `u16` (3 TPM → a PIN, 4 → a passphrase) | as Unlock: cancelled, or the secret (1…64 bytes). B.QS asks for it twice and sends it once |
+| `0x0205` ShowSecret | custody `u16`, text `str8` (the recovery key) | `u8` as Consent: 0 = not written down (enrolment stops), else written down |
 
 B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the
 packets of this channel into its SecureArena, so the PIN never lands in ordinary memory.

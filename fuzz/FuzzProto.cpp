@@ -46,7 +46,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         same(encodePrompt(g_out, p->header.id, p->prompt), in);
     if (auto a = decodeAnswer(in)) {
         same(a->status ? encodeAnswerError(g_out, a->header.type, a->header.id, *a->status)
-                       : encodeAnswer(g_out, a->header.id, a->answer),
+                       : encodeAnswer(g_out, a->header.type, a->header.id, a->answer),
              in);
     }
     return 0;

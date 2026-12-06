@@ -56,6 +56,7 @@ endif()
 # bsecret-core's request handling, unlock and prompt client; the executable comes with the broker.
 add_library(bsecret_core STATIC
     core/Core.cpp core/Core.hpp
+    core/Enrol.cpp core/Enrol.hpp
     core/Prompter.cpp core/Prompter.hpp
     core/Unlock.cpp core/Unlock.hpp)
 target_link_libraries(bsecret_core PUBLIC bsecret_custody bsecret_piv bsecret_proto bsecret_identity)

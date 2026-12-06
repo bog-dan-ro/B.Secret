@@ -5,10 +5,22 @@ namespace bsecret::proto {
 
 namespace {
 
-constexpr uint16_t kTypes[] = { kUnlockPrompt, kConsentPrompt, kStateNote };
+constexpr uint16_t kTypes[] = { kUnlockPrompt,       kConsentPrompt,   kStateNote,
+                                kConfirmEnrolPrompt, kNewSecretPrompt, kShowSecretPrompt };
+static_assert(std::size(kTypes) == std::variant_size_v<Prompt>);
+
+constexpr size_t kMaxItems = 16;
+
+bool answerable(uint16_t type)
+{
+    return type == kUnlockPrompt || type == kConsentPrompt || type == kConfirmEnrolPrompt || type == kNewSecretPrompt
+            || type == kShowSecretPrompt;
+}
 
 void body(SpanWriter &out, const UnlockPrompt &p)
 {
+    if (p.tries < kTriesUnknown)
+        return out.fail();
     out.u16(p.custody);
     wire::str8(out, p.label);
     out.u16(static_cast<uint16_t>(p.tries));
@@ -23,20 +35,93 @@ void body(SpanWriter &out, const StateNote &n)
 {
     out.u8(n.locked ? 1 : 0);
 }
-
-uint16_t typeOf(const Answer &answer)
+void body(SpanWriter &out, const ConfirmEnrolPrompt &p)
 {
-    return std::holds_alternative<UnlockAnswer>(answer) ? kUnlockPrompt : kConsentPrompt;
+    if (p.items.empty() || p.items.size() > kMaxItems)
+        return out.fail();
+    wire::str16(out, p.exe);
+    out.u8(static_cast<uint8_t>(p.items.size()));
+    for (const EnrolItem &i : p.items) {
+        out.u16(i.custody);
+        wire::str8(out, i.label);
+    }
+}
+void body(SpanWriter &out, const NewSecretPrompt &p)
+{
+    out.u16(p.custody);
+}
+void body(SpanWriter &out, const ShowSecretPrompt &p)
+{
+    out.u16(p.custody);
+    wire::str8(out, p.text);
+}
+
+Result<Prompt> readPrompt(uint16_t type, Reader &in)
+{
+    switch (type) {
+    case kUnlockPrompt: {
+        UnlockPrompt p;
+        p.custody = in.u16();
+        p.label = wire::str8(in);
+        p.tries = static_cast<int16_t>(in.u16());
+        if (p.tries < kTriesUnknown)
+            in.fail();
+        return p;
+    }
+    case kConsentPrompt: {
+        ConsentPrompt p;
+        p.exe = wire::str16(in);
+        p.label = wire::str16(in);
+        p.op = in.u8();
+        return p;
+    }
+    case kStateNote: {
+        const uint8_t locked = in.u8();
+        if (locked > 1)
+            in.fail();
+        return StateNote{ locked == 1 };
+    }
+    case kConfirmEnrolPrompt: {
+        ConfirmEnrolPrompt p;
+        p.exe = wire::str16(in);
+        const uint8_t count = in.u8();
+        if (count < 1 || count > kMaxItems)
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            const uint16_t custody = in.u16();
+            p.items.push_back({ custody, wire::str8(in) });
+        }
+        return p;
+    }
+    case kNewSecretPrompt:
+        return NewSecretPrompt{ in.u16() };
+    case kShowSecretPrompt: {
+        ShowSecretPrompt p;
+        p.custody = in.u16();
+        p.text = wire::str8(in);
+        return p;
+    }
+    default:
+        return fail(Errc::Unsupported);
+    }
 }
 
 } // namespace
 
+uint16_t typeOf(const Prompt &prompt)
+{
+    return kTypes[prompt.index()];
+}
+
+bool takesSecret(uint16_t promptType)
+{
+    return promptType == kUnlockPrompt || promptType == kNewSecretPrompt;
+}
+
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt)
 {
-    if (const auto *unlock = std::get_if<UnlockPrompt>(&prompt); unlock && unlock->tries < kTriesUnknown)
-        return fail(Errc::Malformed);
     SpanWriter w(out);
-    wire::writeHeader(w, kTypes[prompt.index()], id);
+    wire::writeHeader(w, typeOf(prompt), id);
     std::visit([&](const auto &p) { body(w, p); }, prompt);
     return wire::finish(w);
 }
@@ -49,45 +134,24 @@ Result<DecodedPrompt> decodePrompt(ByteView message)
     auto header = wire::readHeader(in);
     if (!header)
         return std::unexpected(header.error());
-    Prompt prompt;
-    switch (header->type) {
-    case kUnlockPrompt: {
-        UnlockPrompt p;
-        p.custody = in.u16();
-        p.label = wire::str8(in);
-        p.tries = static_cast<int16_t>(in.u16());
-        if (p.tries < kTriesUnknown)
-            in.fail();
-        prompt = p;
-        break;
-    }
-    case kConsentPrompt: {
-        ConsentPrompt p;
-        p.exe = wire::str16(in);
-        p.label = wire::str16(in);
-        p.op = in.u8();
-        prompt = p;
-        break;
-    }
-    case kStateNote: {
-        const uint8_t locked = in.u8();
-        if (locked > 1)
-            in.fail();
-        prompt = StateNote{ locked == 1 };
-        break;
-    }
-    default:
-        return fail(Errc::Unsupported);
-    }
+    // Built in place: moving a variant with empty-ish alternatives trips GCC's -Wmaybe-uninitialized.
+    Result<DecodedPrompt> decoded(std::in_place);
+    decoded->header = *header;
+    if (auto prompt = readPrompt(header->type, in); !prompt)
+        return std::unexpected(prompt.error());
+    else
+        decoded->prompt = std::move(*prompt);
     if (auto ended = wire::end(in); !ended)
         return std::unexpected(ended.error());
-    return DecodedPrompt{ *header, prompt };
+    return decoded;
 }
 
-Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint32_t id, const Answer &answer)
+Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint32_t id, const Answer &answer)
 {
+    if (!answerable(promptType) || takesSecret(promptType) != std::holds_alternative<UnlockAnswer>(answer))
+        return fail(Errc::Malformed);
     SpanWriter w(out);
-    wire::writeHeader(w, typeOf(answer) | kReplyBit, id);
+    wire::writeHeader(w, promptType | kReplyBit, id);
     wire::writeStatus(w, std::nullopt);
     if (const auto *unlock = std::get_if<UnlockAnswer>(&answer)) {
         if (unlock->cancelled) {
@@ -110,7 +174,7 @@ Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint32_t id, const Answer 
 
 Result<ByteView> encodeAnswerError(std::span<uint8_t> out, uint16_t promptType, uint32_t id, Error error)
 {
-    if (promptType != kUnlockPrompt && promptType != kConsentPrompt)
+    if (!answerable(promptType))
         return fail(Errc::Malformed);
     SpanWriter w(out);
     wire::writeHeader(w, promptType | kReplyBit, id);
@@ -127,18 +191,18 @@ Result<DecodedAnswer> decodeAnswer(ByteView message)
     if (!header)
         return std::unexpected(header.error());
     const uint16_t type = header->type & ~kReplyBit;
-    if (!(header->type & kReplyBit) || (type != kUnlockPrompt && type != kConsentPrompt))
+    if (!(header->type & kReplyBit) || !answerable(type))
         return fail(Errc::Malformed);
     header->type = type;
     auto status = wire::readStatus(in);
     if (!status)
         return std::unexpected(status.error());
     DecodedAnswer d{ *header, *status, UnlockAnswer{} };
-    if (type == kConsentPrompt)
+    if (!takesSecret(type))
         d.answer = Consent::Deny;
     if (!*status) {
         const uint8_t a = in.u8();
-        if (type == kUnlockPrompt) {
+        if (takesSecret(type)) {
             UnlockAnswer u;
             u.cancelled = a == 0;
             if (a == 1) {

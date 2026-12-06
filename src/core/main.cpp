@@ -167,7 +167,7 @@ int main()
     if (!prompter)
         return fatal("prompt channel", prompter.error());
     static piv::PcscTransport card; // connects only when a PIV recipient is being opened
-    core::Custodies custodies{ &card, std::nullopt };
+    core::Custodies custodies{ &card, std::nullopt, {} }; // E3: the format's Argon2id default
 #ifdef BSECRET_HAVE_TPM
     custodies.tpm = std::string(); // the TSS default TCTI; used only for a TPM recipient
 #endif

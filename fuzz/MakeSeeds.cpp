@@ -72,8 +72,14 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodePrompt(buf, 2, UnlockPrompt{ 1, "card", 5 }));
     ok &= add(encodePrompt(buf, 3, ConsentPrompt{ "/usr/bin/b", "key", 4 }));
     ok &= add(encodePrompt(buf, 0, StateNote{ true }));
-    ok &= add(encodeAnswer(buf, 2, UnlockAnswer{ false, view("123456") }));
-    ok &= add(encodeAnswer(buf, 3, Consent::AllowOnce));
+    ok &= add(encodeAnswer(buf, kUnlockPrompt, 2, UnlockAnswer{ false, view("123456") }));
+    ok &= add(encodeAnswer(buf, kConsentPrompt, 3, Consent::AllowOnce));
+    ok &= add(encodeRequest(buf, 1, EnrolRequest{ { { kCustodyPiv, 0x82, "card" }, { kCustodyRecovery, 0, {} } } }));
+    ok &= add(encodePrompt(buf, 4, ConfirmEnrolPrompt{ "/usr/bin/bsecret", { { 1, "card" }, { 5, "" } } }));
+    ok &= add(encodePrompt(buf, 5, NewSecretPrompt{ 4 }));
+    ok &= add(encodePrompt(buf, 6, ShowSecretPrompt{ 5, "AAAQ-EAYE-AUDA-OCAJ-BIFQ-YDIO-B4" }));
+    ok &= add(encodeAnswer(buf, kNewSecretPrompt, 5, UnlockAnswer{ false, view("passphrase") }));
+    ok &= add(encodeAnswer(buf, kShowSecretPrompt, 6, Consent::AllowOnce));
     ok &= add(encodeAnswerError(buf, kUnlockPrompt, 2, { Errc::Policy }));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);

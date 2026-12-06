@@ -54,6 +54,7 @@ private:
     Result<ByteView> remove(const proto::Peer &peer, const proto::Header &h, const proto::DeleteRequest &r);
     Result<ByteView> hmac(const proto::Peer &peer, const proto::Header &h, const proto::HmacRequest &r);
     Result<ByteView> derive(const proto::Peer &peer, const proto::Header &h, const proto::DeriveRequest &r);
+    Result<ByteView> enrol(const proto::Peer &peer, const proto::Header &h, const proto::EnrolRequest &r);
 
     std::string m_dir;
     Fd m_lock;
