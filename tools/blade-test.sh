@@ -15,9 +15,11 @@ find "$build/tests" -maxdepth 1 -type f -name 'bsecret-*' -perm -u+x -exec insta
 cp -r "$src/tests/apdu" /tmp/bsecret-test/ && chmod -R a+rX /tmp/bsecret-test/apdu
 install -d -m 755 /tmp/bsecret-test/libexec # bsecret-core finds bsecretd in its own directory
 install -m 755 "$build/libexec/bsecret-core" "$build/libexec/bsecretd" /tmp/bsecret-test/libexec/
+install -d -m 755 /tmp/bsecret-test/bin
+install -m 755 "$build/bin/bsecret" /tmp/bsecret-test/bin/
 for t in /tmp/bsecret-test/bsecret-test-*; do
     echo "=== $(basename "$t") as bogdan"
     (cd /tmp && runuser -u bogdan -- env BSECRET_TEST_DATA=/tmp/bsecret-test/apdu \
         BSECRET_TEST_PEER=/tmp/bsecret-test/bsecret-peer-helper \
-        BSECRET_TEST_CORE=/tmp/bsecret-test/libexec/bsecret-core "$t")
+        BSECRET_TEST_CORE=/tmp/bsecret-test/libexec/bsecret-core BSECRET_TEST_CLI=/tmp/bsecret-test/bin/bsecret "$t")
 done

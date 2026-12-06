@@ -79,3 +79,9 @@ target_link_libraries(bsecretd PRIVATE bsecret_proto bsecret_identity PkgConfig:
 
 set_target_properties(bsecret-core bsecretd PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/libexec)
 install(TARGETS bsecret-core bsecretd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/bsecret)
+
+# bsecret: the command-line client; base and proto only.
+add_executable(bsecret cli/Client.cpp cli/Client.hpp cli/main.cpp)
+target_link_libraries(bsecret PRIVATE bsecret_proto)
+set_target_properties(bsecret PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+install(TARGETS bsecret RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

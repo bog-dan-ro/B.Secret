@@ -2,8 +2,9 @@
 
 Hardened secret manager for B.QS: each secret is delivered only to the program that owns it, and the
 vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key).
-Work in progress: `bsecret-core` and its broker `bsecretd` run; there is no client program and no
-enrolment yet (tests create the vault with the library).
+Work in progress: `bsecret-core`, its broker `bsecretd` and the `bsecret` CLI run; the prompts are
+meant to be drawn by B.QS, which does not speak the prompt protocol yet, and there is no Secret
+Service shim yet.
 
 ## Build
 
@@ -41,6 +42,22 @@ The PIV tests replay `tests/apdu/slot82-roundtrip.txt`, sessions recorded with t
 (`bsecret-piv-live`: read the slot key, wrap, PIN tries, VERIFY + GENERAL AUTHENTICATE with a card
 reset, PIN tries again) as `bogdan` in a logind seat session, and records it again.
 
+## Use
+
+`bsecret-core` is started by B.QS with the prompt channel as fd 3 (it refuses to run otherwise); it
+starts `bsecretd`. Then, in that session:
+
+```
+bsecret enrol --card 82:main --recovery    # once: B.QS confirms, shows the recovery key
+printf %s 'hunter2' | bsecret store 'ssh key' service=ssh
+bsecret search service=ssh                 # ID, collection, label, attributes
+bsecret get ID                             # B.QS asks for consent first
+bsecret lock
+```
+
+Every entry belongs to the program that stored it (its executable's path); another program cannot
+find, read or use it. `bsecret --help` lists every command.
+
 ## Layout
 
 | Directory | What | May use |
@@ -55,6 +72,7 @@ reset, PIN tries again) as `bogdan` in a logind seat session, and records it aga
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
 | `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
 | `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event) | base, proto, identity, libsystemd; **no crypto** (tested) |
+| `src/cli` | `bsecret`, the command-line client | base, proto; **no crypto** (tested) |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs) and every protocol decoder (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto]`) | host only |
 
 ## License

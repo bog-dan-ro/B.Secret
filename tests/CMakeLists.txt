@@ -30,6 +30,13 @@ target_link_libraries(bsecret-test-service PRIVATE bsecret_custody bsecret_proto
 target_compile_definitions(bsecret-test-service PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>")
 add_dependencies(bsecret-test-service bsecret-core bsecretd)
 
+# The CLI against the real service, and the two-program acceptance test.
+bsecret_test(bsecret-test-cli CliTests.cpp)
+target_link_libraries(bsecret-test-cli PRIVATE bsecret_custody bsecret_proto)
+target_compile_definitions(bsecret-test-cli PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>"
+                                                   BSECRET_TEST_CLI="$<TARGET_FILE:bsecret>")
+add_dependencies(bsecret-test-cli bsecret bsecret-core bsecretd)
+
 bsecret_test(bsecret-test-crypto CryptoTests.cpp)
 target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 
@@ -63,5 +70,7 @@ endif()
 # libsystemd and no Qt.
 add_test(NAME bsecretd-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecretd>
          libsodium libcrypto libssl libpcsclite libtss2)
+add_test(NAME bsecret-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret>
+         libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
 add_test(NAME bsecret-core-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-core>
          libsystemd libQt)
