@@ -34,6 +34,10 @@ ninja and runs the tests as root and again as `bogdan` (`tools/blade-test.sh`).
 | Directory | What | May use |
 |---|---|---|
 | `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed) | libc |
+| `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, Argon2id, BLAKE2b MAC, padding, P-256 checks and ephemeral ECDH | the only user of libsodium and libcrypto |
+| `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
+| `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
+| `fuzz` | libFuzzer target for the vault parsers (`fuzz/run.sh BUILD_DIR [SECONDS]`) | host only |
 
 ## License
 

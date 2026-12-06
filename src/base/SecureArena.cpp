@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 
@@ -70,7 +71,9 @@ Result<std::unique_ptr<SecureArena>> SecureArena::create(size_t size)
     };
     if (mprotect(p, data, PROT_READ | PROT_WRITE) != 0)
         return undo(errno);
-    if (mlock(p, data) != 0)
+    // The raw syscall: sanitizer runtimes replace mlock() with a no-op that reports success, and
+    // the lock must not depend on what a library interposes.
+    if (syscall(SYS_mlock, p, data) != 0)
         return undo(errno);
     if (madvise(p, data, MADV_DONTDUMP) != 0)
         return undo(errno);

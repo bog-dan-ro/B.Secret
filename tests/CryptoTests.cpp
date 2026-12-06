@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "TestUtil.hpp"
+#include "crypto/Crypto.hpp"
+
+#include <array>
+
+using namespace bsecret;
+using namespace bsecret::crypto;
+using bsecret::test::hex;
+
+TEST_CASE("HKDF-SHA256: RFC 5869 test cases 1 and 3 (empty salt)")
+{
+    const Bytes ikm(22, 0x0b);
+    Bytes okm(42);
+    hkdf(okm, ikm, hex("000102030405060708090a0b0c"), hex("f0f1f2f3f4f5f6f7f8f9"));
+    CHECK(okm == hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+    hkdf(okm, ikm, {}, {});
+    CHECK(okm == hex("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"));
+}
+
+TEST_CASE("XChaCha20-Poly1305 round trip; any change is refused and the output wiped")
+{
+    std::array<uint8_t, kKeySize> key;
+    std::array<uint8_t, kNonceSize> nonce;
+    randomBytes(key);
+    randomBytes(nonce);
+    const Bytes plain = hex("00112233445566778899aabbccddeeff00");
+    const Bytes aad = hex("a0a1a2");
+    const Bytes cipher = aeadEncrypt(plain, aad, nonce, key);
+    REQUIRE(cipher.size() == plain.size() + kTagSize);
+    Bytes out(plain.size());
+    REQUIRE(aeadDecrypt(out, cipher, aad, nonce, key));
+    CHECK(out == plain);
+
+    for (size_t i = 0; i < cipher.size(); ++i) {
+        Bytes bad = cipher;
+        bad[i] ^= 0x01;
+        CHECK_FALSE(aeadDecrypt(out, bad, aad, nonce, key));
+        CHECK(out == Bytes(plain.size(), 0));
+    }
+    Bytes badAad = aad;
+    badAad[0] ^= 0x80;
+    CHECK_FALSE(aeadDecrypt(out, cipher, badAad, nonce, key));
+    std::array<uint8_t, kNonceSize> badNonce = nonce;
+    badNonce[23] ^= 1;
+    CHECK_FALSE(aeadDecrypt(out, cipher, aad, badNonce, key));
+    Bytes wrongSize(plain.size() + 1);
+    CHECK_FALSE(aeadDecrypt(wrongSize, cipher, aad, nonce, key));
+}
+
+TEST_CASE("BLAKE2b-256 MAC depends on key and data")
+{
+    std::array<uint8_t, kKeySize> key{};
+    std::array<uint8_t, kMacSize> a, b, c;
+    const Bytes data = hex("0102030405");
+    mac(a, data, key);
+    mac(b, data, key);
+    CHECK(equal(a, b));
+    key[0] = 1;
+    mac(c, data, key);
+    CHECK_FALSE(equal(a, c));
+    key[0] = 0;
+    mac(c, hex("0102030406"), key);
+    CHECK_FALSE(equal(a, c));
+}
+
+TEST_CASE("Constant-time equal")
+{
+    CHECK(equal(hex("0102"), hex("0102")));
+    CHECK_FALSE(equal(hex("0102"), hex("0103")));
+    CHECK_FALSE(equal(hex("0102"), hex("010200")));
+    CHECK(equal({}, {}));
+}
+
+TEST_CASE("ISO/IEC 7816-4 padding to 64-byte blocks")
+{
+    for (size_t n : std::initializer_list<size_t>{ 0, 1, 63, 64, 65 }) {
+        Bytes buf(paddedSize(n, 64), 0xEE);
+        CHECK(buf.size() % 64 == 0);
+        CHECK(buf.size() > n);
+        REQUIRE(pad(buf, n, 64));
+        const auto back = unpad(buf, 64);
+        REQUIRE(back);
+        CHECK(*back == n);
+    }
+    CHECK_FALSE(unpad(Bytes(64, 0), 64));
+    CHECK_FALSE(unpad(Bytes(63, 0x80), 64));
+    Bytes small(63);
+    CHECK_FALSE(pad(small, 0, 64));
+}
+
+TEST_CASE("Argon2id: deterministic per salt, refuses zero passes")
+{
+    std::array<uint8_t, kSaltSize> salt{};
+    Bytes a(32), b(32), c(32);
+    const Bytes pass = hex("70617373");
+    REQUIRE(argon2id(a, pass, salt, 1, 8));
+    REQUIRE(argon2id(b, pass, salt, 1, 8));
+    CHECK(a == b);
+    salt[0] = 1;
+    REQUIRE(argon2id(c, pass, salt, 1, 8));
+    CHECK(a != c);
+    CHECK_FALSE(argon2id(c, pass, salt, 0, 8));
+}
+
+namespace {
+// The P-256 generator.
+const Bytes kG = hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+                     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+std::span<const uint8_t, kP256PointSize> point(const Bytes &b)
+{
+    return std::span<const uint8_t>(b).first<kP256PointSize>();
+}
+} // namespace
+
+TEST_CASE("P-256 point validation")
+{
+    CHECK(p256Valid(point(kG)));
+    Bytes off = kG;
+    off[64] ^= 1;
+    CHECK_FALSE(p256Valid(point(off)));
+    Bytes compressedTag = kG;
+    compressedTag[0] = 0x02;
+    CHECK_FALSE(p256Valid(point(compressedTag)));
+    CHECK_FALSE(p256Valid(point(Bytes(65, 0))));
+}
+
+TEST_CASE("P-256 ephemeral ECDH: with the generator as peer, the secret is the ephemeral x")
+{
+    // ECDH(e, G) = x(e*G) = x(ephemeral public point): checks the derivation without a private key.
+    std::array<uint8_t, kP256PointSize> eph1, eph2;
+    std::array<uint8_t, kP256SecretSize> s1, s2;
+    REQUIRE(p256Ephemeral(point(kG), eph1, s1));
+    REQUIRE(p256Ephemeral(point(kG), eph2, s2));
+    CHECK(eph1[0] == 0x04);
+    CHECK(std::equal(s1.begin(), s1.end(), eph1.begin() + 1));
+    CHECK(std::equal(s2.begin(), s2.end(), eph2.begin() + 1));
+    CHECK(eph1 != eph2);
+    CHECK(p256Valid(eph1));
+
+    Bytes off = kG;
+    off[64] ^= 1;
+    CHECK_FALSE(p256Ephemeral(point(off), eph1, s1));
+}

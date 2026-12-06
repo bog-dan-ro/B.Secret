@@ -4,12 +4,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace bsecret {
 
 using Bytes = std::vector<uint8_t>;
 using ByteView = std::span<const uint8_t>;
+
+inline ByteView view(std::string_view s)
+{
+    return { reinterpret_cast<const uint8_t *>(s.data()), s.size() };
+}
+
+inline std::string text(ByteView b)
+{
+    return { reinterpret_cast<const char *>(b.data()), b.size() };
+}
 
 // Bounds-checked little-endian reader. A read past the end fails the reader for good:
 // from then on every read returns 0 or an empty span and ok() is false. Check ok()

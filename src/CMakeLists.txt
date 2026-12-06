@@ -8,3 +8,22 @@ add_library(bsecret_base STATIC
     base/Fd.hpp
     base/SecureArena.cpp base/SecureArena.hpp)
 target_include_directories(bsecret_base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# The only library that may include sodium.h or openssl/*.
+add_library(bsecret_crypto STATIC
+    crypto/Crypto.hpp
+    crypto/P256.cpp
+    crypto/Sodium.cpp)
+target_link_libraries(bsecret_crypto PUBLIC bsecret_base PRIVATE PkgConfig::sodium OpenSSL::Crypto)
+
+add_library(bsecret_vault STATIC
+    vault/Recipient.cpp vault/Recipient.hpp
+    vault/Vault.cpp vault/Vault.hpp
+    vault/VaultFile.cpp vault/VaultFile.hpp)
+target_link_libraries(bsecret_vault PUBLIC bsecret_crypto)
+
+add_library(bsecret_custody STATIC
+    custody/Passphrase.cpp custody/Passphrase.hpp
+    custody/Recovery.cpp custody/Recovery.hpp)
+target_link_libraries(bsecret_custody PUBLIC bsecret_vault)
+

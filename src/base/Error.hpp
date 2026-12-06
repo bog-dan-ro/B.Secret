@@ -9,6 +9,12 @@ namespace bsecret {
 enum class Errc : uint8_t {
     System, // a system call failed; detail = errno
     ArenaFull, // no room left in the SecureArena
+    Malformed, // input that does not follow the format
+    Unsupported, // a version, suite, flag or critical recipient this build does not know
+    TooLarge, // a length or count above its bound
+    AuthFailed, // a MAC or AEAD tag did not verify: wrong key or tampered data
+    NotFound, // no such secret, or no recipient of the wanted kind
+    Busy, // the vault is locked by another writer
 };
 
 struct Error
