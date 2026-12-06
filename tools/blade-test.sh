@@ -1,0 +1,19 @@
+#!/bin/sh
+# blade-test.sh -- on the blade: build this tree natively (ninja) and run the unit tests:
+# ctest as root, then every test binary again as bogdan, because root's CAP_IPC_LOCK
+# ignores RLIMIT_MEMLOCK (systemd's 8 MiB) and so hides the SecureArena limits.
+# bogdan cannot read /root, so the binaries and test data run from /tmp/bsecret-test.
+set -eu
+src=$(cd "$(dirname "$0")/.." && pwd)
+build=$src/build
+[ -f "$build/build.ninja" ] || cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBSECRET_WERROR=ON
+ninja -C "$build"
+ctest --test-dir "$build" --output-on-failure
+rm -rf /tmp/bsecret-test
+install -d -m 755 /tmp/bsecret-test
+find "$build/tests" -maxdepth 1 -type f -name 'bsecret-*' -perm -u+x -exec install -m 755 {} /tmp/bsecret-test/ \;
+cp -r "$src/tests/apdu" /tmp/bsecret-test/ && chmod -R a+rX /tmp/bsecret-test/apdu
+for t in /tmp/bsecret-test/bsecret-test-*; do
+    echo "=== $(basename "$t") as bogdan"
+    (cd /tmp && runuser -u bogdan -- env BSECRET_TEST_DATA=/tmp/bsecret-test/apdu "$t")
+done
