@@ -24,6 +24,12 @@ target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 bsecret_test(bsecret-test-core CoreTests.cpp)
 target_link_libraries(bsecret-test-core PRIVATE bsecret_core)
 
+# The real bsecret-core and bsecretd, with a fake B.QS and this test as the client.
+bsecret_test(bsecret-test-service ServiceTests.cpp)
+target_link_libraries(bsecret-test-service PRIVATE bsecret_custody bsecret_proto)
+target_compile_definitions(bsecret-test-service PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>")
+add_dependencies(bsecret-test-service bsecret-core bsecretd)
+
 bsecret_test(bsecret-test-crypto CryptoTests.cpp)
 target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 
@@ -52,3 +58,10 @@ if(BSECRET_HAVE_TPM)
     add_executable(bsecret-tpm-live TpmLive.cpp)
     target_link_libraries(bsecret-tpm-live PRIVATE bsecret_tpm)
 endif()
+
+# What the two programs may link (layout §2): the broker no crypto, card or TPM library; the core no
+# libsystemd and no Qt.
+add_test(NAME bsecretd-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecretd>
+         libsodium libcrypto libssl libpcsclite libtss2)
+add_test(NAME bsecret-core-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-core>
+         libsystemd libQt)

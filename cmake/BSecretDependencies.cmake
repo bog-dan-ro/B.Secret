@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Only src/crypto may use libsodium and libcrypto; only src/custody/piv uses libpcsclite and only
-# src/custody/tpm uses tpm2-tss.
+# Only src/crypto may use libsodium and libcrypto; only src/custody/piv uses libpcsclite, only
+# src/custody/tpm tpm2-tss and only src/broker libsystemd.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(sodium REQUIRED IMPORTED_TARGET libsodium>=1.0.18)
 pkg_check_modules(pcsclite REQUIRED IMPORTED_TARGET libpcsclite)
 find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+# sd-event (and later sd-bus) for the broker only: bsecret-core must not link libsystemd (R3).
+pkg_check_modules(systemd REQUIRED IMPORTED_TARGET libsystemd>=253)
 
 # The TPM custody: AUTO builds it when tpm2-tss is found (not on the Sun Blade, which has no TPM).
 set(BSECRET_WITH_TPM AUTO CACHE STRING "TPM 2.0 custody through tpm2-tss: AUTO, ON or OFF")

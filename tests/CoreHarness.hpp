@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Shared by the core tests and the service tests: a fake B.QS answering prompts from a script on its end
+// of the prompt channel, and a vault directory with known custodies.
+#pragma once
+
+#include "TestUtil.hpp"
+#include "custody/Passphrase.hpp"
+#include "custody/Recovery.hpp"
+#include "proto/Prompt.hpp"
+#include "vault/Vault.hpp"
+#include "vault/VaultFile.hpp"
+
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+namespace bsecret::test {
+
+using namespace bsecret::proto;
+using namespace std::chrono_literals;
+
+constexpr std::string_view kPassphrase = "correct horse";
+
+crypto::Key key(const SecureBuffer &b)
+{
+    return b.span().first<crypto::kKeySize>();
+}
+
+Bytes bytesOf(std::string_view s)
+{
+    return { s.begin(), s.end() };
+}
+
+// What the fake B.QS saw, and what it is told to answer.
+struct Seen
+{
+    uint16_t type = 0;
+    uint16_t custody = 0;
+    int tries = 0;
+    std::string exe, label;
+    bool locked = false;
+};
+struct Scripted
+{
+    bool cancel = false;
+    std::string pin;
+    std::optional<Consent> consent;
+};
+Scripted pin(std::string_view p)
+{
+    return { false, std::string(p), std::nullopt };
+}
+Scripted cancel()
+{
+    return { true, {}, std::nullopt };
+}
+Scripted consent(Consent c)
+{
+    return { false, {}, c };
+}
+
+class FakeBqs
+{
+public:
+    explicit FakeBqs(Fd fd) : m_fd(std::move(fd)), m_thread([this] { loop(); }) { }
+    FakeBqs(const FakeBqs &) = delete;
+    FakeBqs &operator=(const FakeBqs &) = delete;
+    ~FakeBqs()
+    {
+        shutdown(m_fd.get(), SHUT_RDWR);
+        m_thread.join();
+    }
+
+    void answer(std::initializer_list<Scripted> answers)
+    {
+        std::lock_guard lock(m_mutex);
+        m_script.insert(m_script.end(), answers);
+    }
+    // The prompts and notes seen so far, waiting up to a second for at least n.
+    std::vector<Seen> seen(size_t n = 0)
+    {
+        for (int i = 0; i < 100; ++i) {
+            {
+                std::lock_guard lock(m_mutex);
+                if (m_seen.size() >= n)
+                    return m_seen;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        std::lock_guard lock(m_mutex);
+        return m_seen;
+    }
+    size_t unanswered()
+    {
+        std::lock_guard lock(m_mutex);
+        return m_script.size();
+    }
+    void clear()
+    {
+        std::lock_guard lock(m_mutex);
+        m_seen.clear();
+    }
+
+private:
+    void loop()
+    {
+        std::vector<uint8_t> in(kMaxMessage), out(kMaxMessage);
+        for (;;) {
+            const ssize_t n = recv(m_fd.get(), in.data(), in.size(), 0);
+            if (n <= 0)
+                return;
+            auto prompt = decodePrompt(ByteView(in.data(), static_cast<size_t>(n)));
+            if (!prompt)
+                return;
+            Seen s;
+            s.type = prompt->header.type;
+            std::visit(
+                    [&](const auto &p) {
+                        using T = std::decay_t<decltype(p)>;
+                        if constexpr (std::is_same_v<T, UnlockPrompt>) {
+                            s.custody = p.custody;
+                            s.tries = p.tries;
+                            s.label = p.label;
+                        } else if constexpr (std::is_same_v<T, ConsentPrompt>) {
+                            s.exe = p.exe;
+                            s.label = p.label;
+                        } else {
+                            s.locked = p.locked;
+                        }
+                    },
+                    prompt->prompt);
+            std::optional<Scripted> next;
+            {
+                std::lock_guard lock(m_mutex);
+                m_seen.push_back(s);
+                if (s.type != kStateNote && !m_script.empty()) {
+                    next = m_script.front();
+                    m_script.pop_front();
+                }
+            }
+            if (s.type == kStateNote)
+                continue;
+            Result<ByteView> reply = fail(Errc::Policy);
+            if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
+                reply = encodeAnswerError(out, s.type, prompt->header.id, { Errc::Policy });
+            else if (s.type == kConsentPrompt)
+                reply = encodeAnswer(out, prompt->header.id, next->consent.value_or(Consent::Deny));
+            else
+                reply = encodeAnswer(out, prompt->header.id, UnlockAnswer{ next->cancel, view(next->pin) });
+            if (!reply || send(m_fd.get(), reply->data(), reply->size(), MSG_NOSIGNAL) < 0)
+                return;
+        }
+    }
+
+    Fd m_fd;
+    std::mutex m_mutex;
+    std::deque<Scripted> m_script;
+    std::vector<Seen> m_seen;
+    std::thread m_thread;
+};
+
+// A vault directory with a PIV-shaped recipient, a recovery key and a passphrase (cheapest Argon2id).
+struct VaultDir
+{
+    std::string dir;
+    SecureBuffer master = secure(vault::kMasterSize, 0x4d);
+    SecureBuffer recoveryKey = secure(custody::kRecoveryKeySize, 0x52);
+    std::string recoveryText;
+
+    // at: the directory (created); empty: a new temporary one. withCard: a PIV-shaped recipient first;
+    // leave it out for any test that runs the real bsecret-core, which would open the host's card.
+    explicit VaultDir(bool create = true, std::string at = {}, bool withCard = true)
+    {
+        if (at.empty()) {
+            char tmpl[] = "/tmp/bsecret-core-XXXXXX";
+            REQUIRE(mkdtemp(tmpl));
+            dir = tmpl;
+        } else {
+            dir = std::move(at);
+            std::filesystem::create_directories(dir);
+        }
+        auto text = custody::formatRecoveryKey(recoveryKey.span());
+        REQUIRE(text);
+        recoveryText = std::string(bsecret::text(text->span()));
+        if (!create)
+            return;
+        vault::Vault v = vault::newVault();
+        const Bytes g = test::hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+                                  "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+        const SecureBuffer kek = secure(crypto::kKeySize, 0x99);
+        if (withCard)
+            v.recipients.push_back(vault::wrapMaster(vault::kTypePivP256,
+                                                     vault::pivPrefix({ 0x82, vault::kAlgP256, g, g, view("card") }),
+                                                     v.id, key(kek), key(master)));
+        auto recovery = custody::recoveryRecipient(recoveryKey.span(), v.id, key(master));
+        auto passphrase = custody::passphraseRecipient(view(kPassphrase), { 1, 8 }, v.id, key(master));
+        REQUIRE(recovery);
+        REQUIRE(passphrase);
+        v.recipients.push_back(std::move(*recovery));
+        v.recipients.push_back(std::move(*passphrase));
+        auto bytes = vault::writeVault(v, key(master));
+        REQUIRE(bytes);
+        REQUIRE(vault::writeVaultFile(dir, *bytes));
+    }
+    VaultDir(const VaultDir &) = delete;
+    VaultDir &operator=(const VaultDir &) = delete;
+    ~VaultDir()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+    }
+
+    vault::Vault reopen() const
+    {
+        auto file = vault::readVaultFile(dir);
+        REQUIRE(file);
+        auto v = vault::openVault(*file, key(master));
+        REQUIRE(v);
+        return std::move(*v);
+    }
+};
+
+} // namespace bsecret::test

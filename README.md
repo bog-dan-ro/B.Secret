@@ -2,15 +2,16 @@
 
 Hardened secret manager for B.QS: each secret is delivered only to the program that owns it, and the
 vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key).
-Work in progress: the vault, custody, identity and protocol libraries and the core's request handling
-exist; the core executable, the broker and the clients do not yet.
+Work in progress: `bsecret-core` and its broker `bsecretd` run; there is no client program and no
+enrolment yet (tests create the vault with the library).
 
 ## Build
 
-Needs CMake >= 3.31, a C++23 compiler, `doctest-dev`, `libsodium-dev`, `libssl-dev` and
-`libpcsclite-dev`. SafeCpp is taken from an installed package, else fetched (tag `v1.0`). The TPM
-custody needs `libtss2-dev`: `-DBSECRET_WITH_TPM=AUTO` (default) builds it when found, `ON` requires
-it, `OFF` leaves it out (the Sun Blade has no TPM and builds without it).
+Needs CMake >= 3.31, a C++23 compiler, `doctest-dev`, `libsodium-dev`, `libssl-dev`,
+`libpcsclite-dev` and `libsystemd-dev` (>= 253, for the broker). SafeCpp is taken from an installed
+package, else fetched (tag `v1.0`). The TPM custody needs `libtss2-dev`: `-DBSECRET_WITH_TPM=AUTO`
+(default) builds it when found, `ON` requires it, `OFF` leaves it out (the Sun Blade has no TPM and
+builds without it).
 
 ```
 cmake -S . -B build -G Ninja
@@ -52,7 +53,8 @@ reset, PIN tries again) as `bogdan` in a logind seat session, and records it aga
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
 | `src/custody/piv` | PIV card custody (retired slots 82–95 only) over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
-| `src/core` | `bsecret-core`'s request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
+| `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
+| `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event) | base, proto, identity, libsystemd; **no crypto** (tested) |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs) and every protocol decoder (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto]`) | host only |
 
 ## License

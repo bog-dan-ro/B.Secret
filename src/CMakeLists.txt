@@ -63,3 +63,18 @@ if(BSECRET_HAVE_TPM)
     target_link_libraries(bsecret_core PUBLIC bsecret_tpm)
     target_compile_definitions(bsecret_core PRIVATE BSECRET_HAVE_TPM)
 endif()
+
+# The two programs B.QS's bsecret-core runs, side by side: the core finds bsecretd in its own directory.
+include(GNUInstallDirs)
+add_executable(bsecret-core core/main.cpp)
+target_link_libraries(bsecret-core PRIVATE bsecret_core)
+if(BSECRET_HAVE_TPM)
+    target_compile_definitions(bsecret-core PRIVATE BSECRET_HAVE_TPM)
+endif()
+
+# bsecretd: base, proto, identity and libsystemd only; no keys, no crypto.
+add_executable(bsecretd broker/Broker.cpp broker/Broker.hpp broker/main.cpp)
+target_link_libraries(bsecretd PRIVATE bsecret_proto bsecret_identity PkgConfig::systemd)
+
+set_target_properties(bsecret-core bsecretd PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/libexec)
+install(TARGETS bsecret-core bsecretd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/bsecret)
