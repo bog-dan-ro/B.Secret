@@ -27,3 +27,15 @@ target_compile_definitions(bsecret-test-piv PRIVATE BSECRET_TEST_DATA_DIR="${CMA
 # The live card round trip: run by hand (tools/blade-piv-live.sh), not by ctest.
 add_executable(bsecret-piv-live PivLive.cpp)
 target_link_libraries(bsecret-piv-live PRIVATE bsecret_transcript)
+
+# The TPM custody against a fresh swtpm (with-swtpm.sh; skipped without swtpm), and the live
+# round trip on a real TPM, run by hand (bsecret-tpm-live).
+if(BSECRET_HAVE_TPM)
+    add_executable(bsecret-test-tpm TpmTests.cpp)
+    target_link_libraries(bsecret-test-tpm PRIVATE bsecret_test_main bsecret_tpm)
+    add_test(NAME bsecret-test-tpm COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/with-swtpm.sh $<TARGET_FILE:bsecret-test-tpm>)
+    set_tests_properties(bsecret-test-tpm PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(bsecret-tpm-live TpmLive.cpp)
+    target_link_libraries(bsecret-tpm-live PRIVATE bsecret_tpm)
+endif()

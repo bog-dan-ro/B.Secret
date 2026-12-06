@@ -264,6 +264,38 @@ TEST_CASE("Recipients: unknown non-critical kept, unknown critical refused, PIV 
     CHECK_FALSE(checkRecipient(r));
 }
 
+TEST_CASE("TPM recipient codec: u16 length || TPM2B_PUBLIC, u16 length || TPM2B_PRIVATE, pcrs u8 = 0")
+{
+    const Bytes pub(48, 0x50), priv(160, 0x70);
+    auto recipient = [](Bytes prefix) {
+        Recipient r{ kTypeTpm, 0, std::move(prefix) };
+        r.body.resize(r.body.size() + kWrapSize);
+        return r;
+    };
+    const Bytes prefix = tpmPrefix({ pub, priv });
+    CHECK(prefix.size() == 2 + pub.size() + 2 + priv.size() + 1);
+    const Recipient good = recipient(prefix);
+    REQUIRE(checkRecipient(good));
+    const auto body = parseTpm(good);
+    REQUIRE(body);
+    CHECK(std::ranges::equal(body->publicArea, pub));
+    CHECK(std::ranges::equal(body->privateArea, priv));
+
+    Bytes pcrs = prefix;
+    pcrs.back() = 1;
+    Bytes longer = prefix;
+    longer.push_back(0);
+    Bytes truncated = prefix;
+    truncated.pop_back();
+    Bytes overlong = prefix;
+    overlong[0] = 0xFF; // public length runs past the body
+    for (const Bytes &bad : { pcrs, longer, truncated, overlong, tpmPrefix({ {}, priv }), tpmPrefix({ pub, {} }) }) {
+        const Recipient r = recipient(bad);
+        CHECK_FALSE(parseTpm(r));
+        CHECK(checkRecipient(r).error().code == Errc::Malformed);
+    }
+}
+
 TEST_CASE("Vault file: lock, atomic write, read back, modes")
 {
     char tmpl[] = "/tmp/bsecret-test-XXXXXX";

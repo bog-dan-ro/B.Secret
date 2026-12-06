@@ -72,11 +72,21 @@ struct PassphraseBody
 std::optional<PassphraseBody> parsePassphrase(const Recipient &r);
 Bytes passphrasePrefix(const PassphraseBody &body);
 
+// Type 3: the TPM2B_PUBLIC and TPM2B_PRIVATE of a sealed KEK, each as u16 length || the structure as
+// the TSS marshals it (TPM byte order inside), then pcrs u8 = 0 (a PCR policy; none in v1).
+struct TpmBody
+{
+    ByteView publicArea;
+    ByteView privateArea;
+};
+std::optional<TpmBody> parseTpm(const Recipient &r);
+Bytes tpmPrefix(const TpmBody &body);
+
 // Type 5: salt[16].
 std::optional<ByteView> parseRecoverySalt(const Recipient &r);
 
 // Checks a recipient read from a file: a known type must have its exact layout, an unknown one
-// must not be critical. Type 3 (TPM) is opaque until its custody defines the body.
+// must not be critical.
 Result<void> checkRecipient(const Recipient &r);
 
 } // namespace bsecret::vault

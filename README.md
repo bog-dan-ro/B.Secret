@@ -1,15 +1,15 @@
 # B.Secret
 
 Hardened secret manager for B.QS: each secret is delivered only to the program that owns it, and the
-vault opens only with a custody key (a PIV smartcard slot, later a TPM, a passphrase or a recovery
-key). Work in progress: the vault and custody libraries exist; the core, broker and clients do not
+vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key). Work in progress: the vault and custody libraries exist; the core, broker and clients do not
 yet.
 
 ## Build
 
-Needs CMake >= 3.31, a C++23 compiler, `doctest-dev`, and from step 2 on `libsodium-dev`,
-`libssl-dev` and `libpcsclite-dev`. SafeCpp is taken from an installed package, else fetched
-(tag `v1.0`).
+Needs CMake >= 3.31, a C++23 compiler, `doctest-dev`, `libsodium-dev`, `libssl-dev` and
+`libpcsclite-dev`. SafeCpp is taken from an installed package, else fetched (tag `v1.0`). The TPM
+custody needs `libtss2-dev`: `-DBSECRET_WITH_TPM=AUTO` (default) builds it when found, `ON` requires
+it, `OFF` leaves it out (the Sun Blade has no TPM and builds without it).
 
 ```
 cmake -S . -B build -G Ninja
@@ -29,6 +29,11 @@ the secure arena's limits.
 On the Sun Blade: `tools/sync-blade.sh` copies the tree to `/root/src/B.Secret`, builds it with
 ninja and runs the tests as root and again as `bogdan` (`tools/blade-test.sh`).
 
+The TPM tests run under `tests/with-swtpm.sh` against a fresh software TPM (package `swtpm`;
+ctest reports them skipped without it) and refuse any other TPM. `bsecret-tpm-live [TCTI]` (default
+`device:/dev/tpmrm0`) is the round trip on a real TPM, by hand: one seal and one unseal with the same
+generated PIN, so it never spends a dictionary-attack try.
+
 The PIV tests replay `tests/apdu/slot82-roundtrip.txt`, sessions recorded with the test card.
 `tools/sync-blade.sh tools/blade-piv-live.sh [--readonly]` repeats the live round trip
 (`bsecret-piv-live`: read the slot key, wrap, PIN tries, VERIFY + GENERAL AUTHENTICATE with a card
@@ -43,7 +48,8 @@ reset, PIN tries again) as `bogdan` in a logind seat session, and records it aga
 | `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
 | `src/custody/piv` | PIV card custody (retired slots 82–95 only) over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
-| `fuzz` | libFuzzer target for the vault parsers (`fuzz/run.sh BUILD_DIR [SECONDS]`) | host only |
+| `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
+| `fuzz` | libFuzzer target for the vault parsers and, when built, the TPM blobs (`fuzz/run.sh BUILD_DIR [SECONDS]`) | host only |
 
 ## License
 

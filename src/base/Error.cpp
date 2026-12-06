@@ -32,6 +32,8 @@ const char *errorText(Errc code)
         return "PIN blocked";
     case Errc::Policy:
         return "refused by policy";
+    case Errc::Tpm:
+        return "TPM error";
     }
     return "unknown error";
 }

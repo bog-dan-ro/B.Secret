@@ -106,6 +106,31 @@ Bytes passphrasePrefix(const PassphraseBody &b)
     return w.take();
 }
 
+std::optional<TpmBody> parseTpm(const Recipient &r)
+{
+    if (r.type != kTypeTpm)
+        return std::nullopt;
+    Reader in(prefixOf(r));
+    TpmBody b;
+    b.publicArea = in.bytes(in.u16());
+    b.privateArea = in.bytes(in.u16());
+    const uint8_t pcrs = in.u8();
+    if (!in.atEnd() || b.publicArea.empty() || b.privateArea.empty() || pcrs != 0)
+        return std::nullopt;
+    return b;
+}
+
+Bytes tpmPrefix(const TpmBody &b)
+{
+    Writer w;
+    w.u16(static_cast<uint16_t>(b.publicArea.size()));
+    w.bytes(b.publicArea);
+    w.u16(static_cast<uint16_t>(b.privateArea.size()));
+    w.bytes(b.privateArea);
+    w.u8(0);
+    return w.take();
+}
+
 std::optional<ByteView> parseRecoverySalt(const Recipient &r)
 {
     const ByteView prefix = prefixOf(r);
@@ -123,7 +148,7 @@ Result<void> checkRecipient(const Recipient &r)
     case kTypePivP384:
         return parsePiv(r) ? Result<void>{} : fail(Errc::Malformed);
     case kTypeTpm:
-        return {};
+        return parseTpm(r) ? Result<void>{} : fail(Errc::Malformed);
     case kTypePassphrase:
         return parsePassphrase(r) ? Result<void>{} : fail(Errc::Malformed);
     case kTypeRecovery:

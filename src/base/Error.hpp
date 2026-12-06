@@ -20,6 +20,7 @@ enum class Errc : uint8_t {
     PinRefused, // VERIFY failed; detail = tries left
     PinBlocked, // no PIN tries left
     Policy, // refused by a safety rule, e.g. the PIN counter changed since the prompt
+    Tpm, // the TPM or its TSS failed; detail = TSS2_RC
 };
 
 struct Error

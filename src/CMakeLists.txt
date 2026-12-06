@@ -33,3 +33,9 @@ add_library(bsecret_piv STATIC
     custody/piv/PcscTransport.cpp custody/piv/PcscTransport.hpp
     custody/piv/Piv.cpp custody/piv/Piv.hpp)
 target_link_libraries(bsecret_piv PUBLIC bsecret_vault PkgConfig::pcsclite)
+
+# The TPM 2.0 custody; tpm2-tss only here.
+if(BSECRET_HAVE_TPM)
+    add_library(bsecret_tpm STATIC custody/tpm/Tpm.cpp custody/tpm/Tpm.hpp)
+    target_link_libraries(bsecret_tpm PUBLIC bsecret_vault PRIVATE PkgConfig::tss2)
+endif()
