@@ -37,6 +37,19 @@ target_compile_definitions(bsecret-test-cli PRIVATE BSECRET_TEST_CORE="$<TARGET_
                                                    BSECRET_TEST_CLI="$<TARGET_FILE:bsecret>")
 add_dependencies(bsecret-test-cli bsecret bsecret-core bsecretd)
 
+# The Secret Service shim on a private session bus with this tree's bus config: secret-tool and a copy of
+# it as the two programs, dbus-monitor as the eavesdropper (cases skipped without the tools).
+find_program(BSECRET_DBUS_DAEMON dbus-daemon)
+find_program(BSECRET_SECRET_TOOL secret-tool)
+find_program(BSECRET_DBUS_MONITOR dbus-monitor)
+bsecret_test(bsecret-test-secretservice SecretServiceTests.cpp)
+target_link_libraries(bsecret-test-secretservice PRIVATE bsecret_custody bsecret_proto PkgConfig::systemd)
+target_compile_definitions(bsecret-test-secretservice PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>"
+    BSECRET_TEST_BUS_CONFIG="${PROJECT_BINARY_DIR}/share/bsecret/dbus-1/session.conf"
+    BSECRET_TEST_DBUS_DAEMON="${BSECRET_DBUS_DAEMON}" BSECRET_TEST_SECRET_TOOL="${BSECRET_SECRET_TOOL}"
+    BSECRET_TEST_DBUS_MONITOR="${BSECRET_DBUS_MONITOR}")
+add_dependencies(bsecret-test-secretservice bsecret-core bsecretd)
+
 bsecret_test(bsecret-test-crypto CryptoTests.cpp)
 target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 

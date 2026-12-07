@@ -23,6 +23,7 @@ include(BSecretHardening)
 include(BSecretDependencies)
 
 add_subdirectory(src)
+add_subdirectory(data)
 
 if(BSECRET_BUILD_TESTS)
     enable_testing()

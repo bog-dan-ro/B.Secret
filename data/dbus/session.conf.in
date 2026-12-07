@@ -1,0 +1,22 @@
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     The session bus B.QS starts for its session (startbqs: dbus-run-session -config-file), when B.Secret
+     is installed. docs/secret-service.md. -->
+<busconfig>
+  <!-- First, so that it wins: B.Secret's activation file for org.freedesktop.secrets, which starts
+       nothing. The name belongs to the running bsecretd only. Relative: beside this file. -->
+  <servicedir>services</servicedir>
+
+  <include>@BSECRET_DBUS_SESSION_CONF@</include>
+
+  <!-- No process may read other connections' traffic, which carries released secrets (plain sessions):
+       no BecomeMonitor, and no eavesdropping. An allow rule without eavesdrop="true" does not apply to
+       eavesdropped messages, so the deny is the last match for them only. Deny rules with
+       eavesdrop="true" must not be used: they also cut ordinary traffic. -->
+  <policy context="mandatory">
+    <deny send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Monitoring"/>
+    <deny receive_type="*"/>
+    <allow receive_type="*"/>
+  </policy>
+</busconfig>

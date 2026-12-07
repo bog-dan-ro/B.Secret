@@ -74,8 +74,11 @@ if(BSECRET_HAVE_TPM)
     target_compile_definitions(bsecret-core PRIVATE BSECRET_HAVE_TPM)
 endif()
 
-# bsecretd: base, proto, identity and libsystemd only; no keys, no crypto.
-add_executable(bsecretd broker/Broker.cpp broker/Broker.hpp broker/main.cpp)
+# bsecretd: base, proto, identity and libsystemd only (sd-event, and sd-bus for the Secret Service shim);
+# no keys, no crypto.
+add_executable(bsecretd broker/Broker.cpp broker/Broker.hpp broker/SecretService.cpp broker/SecretService.hpp
+    broker/SecretServiceWire.cpp broker/SecretServiceWire.hpp
+    broker/main.cpp)
 target_link_libraries(bsecretd PRIVATE bsecret_proto bsecret_identity PkgConfig::systemd)
 
 set_target_properties(bsecret-core bsecretd PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/libexec)
@@ -103,18 +106,21 @@ install(FILES base/Bytes.hpp base/Error.hpp DESTINATION ${CMAKE_INSTALL_INCLUDED
 install(FILES proto/Prompt.hpp proto/Wire.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/proto)
 install(EXPORT BSecretTargets NAMESPACE BSecret:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret)
 export(EXPORT BSecretTargets NAMESPACE BSecret:: FILE ${PROJECT_BINARY_DIR}/BSecretTargets.cmake)
-# BSecret_CORE: the bsecret-core B.QS starts, and BSecret_CLI, the bsecret client (for its tests),
-# relative to wherever the package is found: installed, or built here for the build tree's config.
+# BSecret_CORE: the bsecret-core B.QS starts, BSecret_CLI, the bsecret client (for its tests), and
+# BSecret_SESSION_BUS_CONFIG, the config of the session bus B.QS starts (data/), relative to wherever the
+# package is found: installed, or built here for the build tree's config.
 include(CMakePackageConfigHelpers)
 set(BSECRET_CORE_PATH ${CMAKE_INSTALL_LIBEXECDIR}/bsecret/bsecret-core)
 set(BSECRET_CLI_PATH ${CMAKE_INSTALL_BINDIR}/bsecret)
+set(BSECRET_SESSION_BUS_CONFIG_PATH ${CMAKE_INSTALL_DATADIR}/bsecret/dbus-1/session.conf)
 configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/BSecretConfig.cmake.in
                               ${PROJECT_BINARY_DIR}/install/BSecretConfig.cmake
                               INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret
-                              PATH_VARS BSECRET_CORE_PATH BSECRET_CLI_PATH)
+                              PATH_VARS BSECRET_CORE_PATH BSECRET_CLI_PATH BSECRET_SESSION_BUS_CONFIG_PATH)
 install(FILES ${PROJECT_BINARY_DIR}/install/BSecretConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret)
 set(BSECRET_CORE_PATH libexec/bsecret-core)
 set(BSECRET_CLI_PATH bin/bsecret)
+set(BSECRET_SESSION_BUS_CONFIG_PATH share/bsecret/dbus-1/session.conf)
 configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/BSecretConfig.cmake.in ${PROJECT_BINARY_DIR}/BSecretConfig.cmake
                               INSTALL_DESTINATION ${PROJECT_BINARY_DIR} INSTALL_PREFIX ${PROJECT_BINARY_DIR}
-                              PATH_VARS BSECRET_CORE_PATH BSECRET_CLI_PATH)
+                              PATH_VARS BSECRET_CORE_PATH BSECRET_CLI_PATH BSECRET_SESSION_BUS_CONFIG_PATH)

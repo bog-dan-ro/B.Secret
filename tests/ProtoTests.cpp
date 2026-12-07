@@ -208,6 +208,71 @@ TEST_CASE("Native bounds: value size, derive length, flags, ops, status, trailin
     CHECK_FALSE(decodeRequest(ok)); // and the other way round
 }
 
+TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round trips, bounds")
+{
+    // Update of the label only: id, mask 1, then the label and nothing else.
+    const Bytes label = encoded(encodeRequest(buffer(), 1, UpdateRequest{ someId(), kUpdateLabel, "new", {}, {}, {} }));
+    CHECK(label == hex("0b00 0000 01000000 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 01 0300 6e6577"));
+    CHECK(encoded(encodeRequest(buffer(), 2, UnlockRequest{})) == hex("0c00 0000 02000000"));
+    CHECK(encoded(encodeRequest(buffer(), 3, ItemRequest{ someId() }))
+          == hex("0a00 0000 03000000 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+
+    roundTrip(UnlockRequest{});
+    CHECK(std::get<ItemRequest>(roundTrip(ItemRequest{ someId() })).id == someId());
+    const Bytes value(100, 0x5a);
+    const auto all = std::get<UpdateRequest>(roundTrip(UpdateRequest{
+            someId(), kUpdateLabel | kUpdateAttributes | kUpdateValue, "l", { { "a", "1" } }, "text/plain", value }));
+    CHECK(all.label == "l");
+    REQUIRE(all.attributes.size() == 1);
+    CHECK(all.attributes[0].value == "1");
+    CHECK(all.contentType == "text/plain");
+    CHECK(copy(all.value) == value);
+    const auto attrs = std::get<UpdateRequest>(roundTrip(UpdateRequest{ someId(), kUpdateAttributes, "", {}, "", {} }));
+    CHECK(attrs.mask == kUpdateAttributes);
+    CHECK(attrs.attributes.empty()); // all attributes removed
+    const auto val = std::get<UpdateRequest>(roundTrip(UpdateRequest{ someId(), kUpdateValue, "", {}, "t", {} }));
+    CHECK(val.value.empty());
+
+    // The mask: at least one known bit, no other; the value within kMaxValue.
+    CHECK_FALSE(encodeRequest(buffer(), 1, UpdateRequest{ someId(), 0, "", {}, "", {} }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, UpdateRequest{ someId(), 8, "", {}, "", {} }));
+    CHECK(encodeRequest(buffer(), 1, UpdateRequest{ someId(), kUpdateValue, "", {}, "", Bytes(kMaxValue + 1) })
+                  .error()
+                  .code
+          == Errc::TooLarge);
+    for (int mask : { 0, 8, 0x81 }) {
+        Bytes m = label;
+        m[kHeaderSize + 16] = static_cast<uint8_t>(mask);
+        CHECK_FALSE(decodeRequest(m));
+    }
+    checkTruncations(label, decodeRequest);
+    Bytes longer = label;
+    longer.push_back(0);
+    CHECK_FALSE(decodeRequest(longer));
+    Bytes unknown = label;
+    unknown[0] = 13;
+    CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
+
+    // Replies: Item answers with one item, Update and Unlock with nothing.
+    ItemInfo info{ someId(), "default", "ssh key", { { "service", "ssh" } }, "text/plain", 10, 20 };
+    const ByteView itemBytes = keep(encoded(encodeReply(buffer(), Op::Item, 4, ItemReply{ info })));
+    auto item = decodeReply(itemBytes);
+    REQUIRE(item);
+    const auto &got = std::get<ItemReply>(item->body).item;
+    CHECK(got.id == someId());
+    CHECK(got.collection == "default");
+    CHECK(got.attributes.size() == 1);
+    CHECK(got.modified == 20);
+    checkTruncations(copy(itemBytes), decodeReply);
+    for (Op op : { Op::Update, Op::Unlock }) {
+        auto empty = decodeReply(encoded(encodeReply(buffer(), op, 1, EmptyReply{})));
+        REQUIRE(empty);
+        CHECK(std::holds_alternative<EmptyReply>(empty->body));
+    }
+    CHECK(encodeReply(buffer(), Op::Item, 1, EmptyReply{}).error().code == Errc::Malformed);
+    CHECK(encodeReply(buffer(), Op::Update, 1, ItemReply{ info }).error().code == Errc::Malformed);
+}
+
 TEST_CASE("Counts beyond the message are refused before anything is allocated")
 {
     // A Search with attribute count 0xffff and no attributes.

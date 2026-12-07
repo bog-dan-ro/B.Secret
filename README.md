@@ -2,9 +2,9 @@
 
 Hardened secret manager for B.QS: each secret is delivered only to the program that owns it, and the
 vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key).
-Work in progress: `bsecret-core`, its broker `bsecretd` and the `bsecret` CLI run; the prompts are
-meant to be drawn by B.QS, which does not speak the prompt protocol yet, and there is no Secret
-Service shim yet.
+Work in progress: `bsecret-core`, its broker `bsecretd` and the `bsecret` CLI run, B.QS draws the
+prompts, and `bsecretd` serves the Secret Service API (`org.freedesktop.secrets`, for libsecret and
+QtKeychain programs) on B.QS's session bus ([docs/secret-service.md](docs/secret-service.md)).
 
 ## Build
 
@@ -27,7 +27,8 @@ cmake -S . -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DBSECRET_SANITIZ
 ```
 
 Run the unit tests as an ordinary user: root's `CAP_IPC_LOCK` ignores `RLIMIT_MEMLOCK`, which hides
-the secure arena's limits.
+the secure arena's limits. The Secret Service tests start a private `dbus-daemon` and use
+`secret-tool` (`libsecret-tools`) and `dbus-monitor`; their cases are skipped without them.
 
 On the Sun Blade: `tools/sync-blade.sh` copies the tree to `/root/src/B.Secret`, builds it with
 ninja and runs the tests as root and again as `bogdan` (`tools/blade-test.sh`).
@@ -72,15 +73,17 @@ find, read or use it. `bsecret --help` lists every command.
 | `src/custody/piv` | PIV card custody, P-384 keys in retired slots only, over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
 | `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
-| `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event) | base, proto, identity, libsystemd; **no crypto** (tested) |
+| `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event); the Secret Service shim on B.QS's bus (sd-bus) | base, proto, identity, libsystemd; **no crypto** (tested) |
 | `src/cli` | `bsecret`, the command-line client | base, proto; **no crypto** (tested) |
+| `data/dbus` | the config of the session bus B.QS starts: `org.freedesktop.secrets` kept for B.Secret, no monitoring | — |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs) and every protocol decoder (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto]`) | host only |
 
 ## For B.QS
 
 `find_package(BSecret CONFIG)` gives `BSecret::Prompt` (the prompt channel's codec, headers under
-`bsecret/proto/`), `BSecret_CORE`, the `bsecret-core` to start with the prompt channel as fd 3, and
-`BSecret_CLI`, the `bsecret` client.
+`bsecret/proto/`), `BSecret_CORE`, the `bsecret-core` to start with the prompt channel as fd 3,
+`BSecret_CLI`, the `bsecret` client, and `BSecret_SESSION_BUS_CONFIG`, the config to start the session's
+bus with (`dbus-run-session --config-file`).
 From an installed package, or straight from a build tree with `-DBSecret_DIR=<B.Secret build dir>`.
 
 ## License

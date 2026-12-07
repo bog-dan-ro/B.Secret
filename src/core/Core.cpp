@@ -7,6 +7,7 @@
 #include "vault/VaultFile.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <unistd.h>
 
 namespace bsecret::core {
@@ -161,6 +162,12 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
                               [&](const proto::DeleteRequest &r) { return remove(peer, h, r); },
                               [&](const proto::HmacRequest &r) { return hmac(peer, h, r); },
                               [&](const proto::DeriveRequest &r) { return derive(peer, h, r); },
+                              [&](const proto::ItemRequest &r) { return item(peer, h, r); },
+                              [&](const proto::UpdateRequest &r) { return update(peer, h, r); },
+                              [&](const proto::UnlockRequest &) {
+                                  return proto::encodeReply(m_reply.span(), proto::Op::Unlock, h.id,
+                                                            proto::EmptyReply{});
+                              },
                               [&](const auto &) -> Result<ByteView> { return fail(Errc::Unsupported); },
                       },
                       request);
@@ -280,6 +287,44 @@ Result<ByteView> Core::search(const proto::Peer &peer, const proto::Header &h, c
         out.items.push_back({ e.id, e.collection, e.label, views(e.attributes), e.contentType, e.created, e.modified });
     }
     return proto::encodeReply(m_reply.span(), proto::Op::Search, h.id, out);
+}
+
+Result<ByteView> Core::item(const proto::Peer &peer, const proto::Header &h, const proto::ItemRequest &r)
+{
+    const vault::Entry *e = findOwn(peer.owner, r.id);
+    if (!e)
+        return fail(Errc::NotFound);
+    return proto::encodeReply(m_reply.span(), proto::Op::Item, h.id,
+                              proto::ItemReply{ { e->id, e->collection, e->label, views(e->attributes), e->contentType,
+                                                  e->created, e->modified } });
+}
+
+// No consent: the caller writes its own entry, as with Store.
+Result<ByteView> Core::update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r)
+{
+    if ((r.mask & proto::kUpdateAttributes) && !uniqueNames(r.attributes))
+        return fail(Errc::Malformed);
+    if (!findOwn(peer.owner, r.id))
+        return fail(Errc::NotFound);
+    vault::Vault next = m_vault;
+    if (r.mask & proto::kUpdateValue) {
+        if (auto set = vault::setSecret(next, master(), peer.owner, r.id, r.value); !set)
+            return std::unexpected(set.error());
+    }
+    vault::Entry &e = *std::ranges::find_if(next.entries, [&](const vault::Entry &x) { return x.id == r.id; });
+    if (r.mask & proto::kUpdateLabel)
+        e.label = r.label;
+    if (r.mask & proto::kUpdateAttributes) {
+        e.attributes.clear();
+        for (const proto::Attribute &a : r.attributes)
+            e.attributes.push_back({ std::string(a.name), std::string(a.value) });
+    }
+    if (r.mask & proto::kUpdateValue)
+        e.contentType = r.contentType;
+    e.modified = static_cast<uint64_t>(std::time(nullptr));
+    if (auto committed = commit(std::move(next)); !committed)
+        return std::unexpected(committed.error());
+    return proto::encodeReply(m_reply.span(), proto::Op::Update, h.id, proto::EmptyReply{});
 }
 
 Result<ByteView> Core::get(const proto::Peer &peer, const proto::Header &h, const proto::GetRequest &r)

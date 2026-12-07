@@ -102,6 +102,9 @@ Result<Bytes> writeVault(Vault &vault, crypto::Key master);
 // Adds a secret: entry carries the metadata (owner, collection, label, attributes, content type,
 // policy); id, times, recordVersion, wrappedKey and record are filled in. Returns the new id.
 Result<SecretId> putSecret(Vault &vault, crypto::Key master, Entry entry, ByteView value);
+// Replaces the value of owner's entry id under a fresh data key; the id and the creation time stay,
+// the record version becomes the next write's epoch. NotFound for another owner's entry.
+Result<void> setSecret(Vault &vault, crypto::Key master, ByteView owner, const SecretId &id, ByteView value);
 // Decrypts a value for owner. Keys and AADs are derived from the requesting owner, so asking
 // for another owner's secret fails with Errc::AuthFailed even if the caller picked the wrong entry.
 Result<SecureBuffer> getSecret(const Vault &vault, crypto::Key master, ByteView owner, const SecretId &id);

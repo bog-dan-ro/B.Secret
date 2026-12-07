@@ -10,6 +10,7 @@
 
 #include <climits>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <spawn.h>
@@ -44,11 +45,13 @@ inline bool waitFor(const std::function<bool()> &condition)
     return condition();
 }
 
-// Starts bsecret-core in root's HOME and XDG directories with promptFd as its fd 3.
-inline pid_t startCore(const std::string &root, int promptFd)
+// Starts bsecret-core in root's HOME and XDG directories with promptFd as its fd 3; extra: more of its
+// environment (e.g. DBUS_SESSION_BUS_ADDRESS: without it the broker serves no Secret Service).
+inline pid_t startCore(const std::string &root, int promptFd, const std::vector<std::string> &extra = {})
 {
     std::vector<std::string> env = { "HOME=" + root, "XDG_RUNTIME_DIR=" + root + "/run",
                                      "XDG_DATA_HOME=" + root + "/data" };
+    env.insert(env.end(), extra.begin(), extra.end());
     std::vector<char *> envp;
     for (std::string &e : env)
         envp.push_back(e.data());
@@ -72,6 +75,60 @@ inline int exitStatus(pid_t pid)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+struct Run
+{
+    int status = -1;
+    std::string out, err;
+};
+
+inline std::string drain(int fd)
+{
+    std::string s;
+    char buf[4096];
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;)
+        s.append(buf, static_cast<size_t>(n));
+    ::close(fd);
+    return s;
+}
+
+// Runs exe with args and exactly env as its environment; input on stdin.
+inline Run runProgram(const std::string &exe, std::vector<std::string> args, std::vector<std::string> env,
+                      std::string_view input = {})
+{
+    int in[2], out[2], err[2];
+    REQUIRE(pipe2(in, O_CLOEXEC) == 0);
+    REQUIRE(pipe2(out, O_CLOEXEC) == 0);
+    REQUIRE(pipe2(err, O_CLOEXEC) == 0);
+    std::vector<char *> envp;
+    for (std::string &e : env)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    std::vector<char *> argv{ const_cast<char *>(exe.c_str()) };
+    for (std::string &a : args)
+        argv.push_back(a.data());
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, err[1], 2);
+    pid_t pid = -1;
+    const int rc = posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(in[0]);
+    ::close(out[1]);
+    ::close(err[1]);
+    REQUIRE(rc == 0);
+    if (!input.empty())
+        REQUIRE(write(in[1], input.data(), input.size()) == static_cast<ssize_t>(input.size()));
+    ::close(in[1]);
+    Run r;
+    r.out = drain(out[0]);
+    r.err = drain(err[0]);
+    r.status = exitStatus(pid);
+    return r;
+}
+
 struct Service
 {
     std::string root;
@@ -81,7 +138,7 @@ struct Service
     std::deque<Bytes> kept;
 
     // withVault: a vault with a recovery key and a passphrase (no card, no TPM); false: none yet (enrol).
-    explicit Service(bool withVault = true)
+    explicit Service(bool withVault = true, const std::vector<std::string> &env = {})
     {
         char tmpl[] = "/tmp/bsecret-svc-XXXXXX";
         REQUIRE(mkdtemp(tmpl));
@@ -91,7 +148,7 @@ struct Service
         int fds[2];
         REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) == 0);
         bqs = std::make_unique<FakeBqs>(Fd(fds[1]));
-        core = startCore(root, fds[0]);
+        core = startCore(root, fds[0], env);
         ::close(fds[0]);
         REQUIRE(waitFor([&] { return access(socketPath().c_str(), F_OK) == 0; }));
     }

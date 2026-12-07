@@ -5,8 +5,6 @@
 // BSECRET_TEST_CLI overrides the CLI's path (runs outside the build tree).
 #include "ServiceHarness.hpp"
 
-#include <fcntl.h>
-
 using namespace bsecret;
 using namespace bsecret::proto;
 using namespace bsecret::test;
@@ -19,55 +17,10 @@ std::string cliPath()
     return std::filesystem::canonical(env ? env : BSECRET_TEST_CLI);
 }
 
-struct Run
-{
-    int status = -1;
-    std::string out, err;
-};
-
-std::string drain(int fd)
-{
-    std::string s;
-    char buf[4096];
-    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;)
-        s.append(buf, static_cast<size_t>(n));
-    ::close(fd);
-    return s;
-}
-
 // Runs exe with args in the service's session; input on stdin.
 Run cli(const Service &s, const std::string &exe, std::vector<std::string> args, std::string_view input = {})
 {
-    int in[2], out[2], err[2];
-    REQUIRE(pipe2(in, O_CLOEXEC) == 0);
-    REQUIRE(pipe2(out, O_CLOEXEC) == 0);
-    REQUIRE(pipe2(err, O_CLOEXEC) == 0);
-    std::string runtime = "XDG_RUNTIME_DIR=" + s.root + "/run";
-    char *envp[] = { runtime.data(), nullptr };
-    std::vector<char *> argv{ const_cast<char *>(exe.c_str()) };
-    for (std::string &a : args)
-        argv.push_back(a.data());
-    argv.push_back(nullptr);
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
-    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
-    posix_spawn_file_actions_adddup2(&actions, err[1], 2);
-    pid_t pid = -1;
-    const int rc = posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), envp);
-    posix_spawn_file_actions_destroy(&actions);
-    ::close(in[0]);
-    ::close(out[1]);
-    ::close(err[1]);
-    REQUIRE(rc == 0);
-    if (!input.empty())
-        REQUIRE(write(in[1], input.data(), input.size()) == static_cast<ssize_t>(input.size()));
-    ::close(in[1]);
-    Run r;
-    r.out = drain(out[0]);
-    r.err = drain(err[0]);
-    r.status = exitStatus(pid);
-    return r;
+    return runProgram(exe, std::move(args), { "XDG_RUNTIME_DIR=" + s.root + "/run" }, input);
 }
 
 std::string hexString(ByteView b)

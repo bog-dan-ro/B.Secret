@@ -55,6 +55,8 @@ private:
     Result<ByteView> hmac(const proto::Peer &peer, const proto::Header &h, const proto::HmacRequest &r);
     Result<ByteView> derive(const proto::Peer &peer, const proto::Header &h, const proto::DeriveRequest &r);
     Result<ByteView> enrol(const proto::Peer &peer, const proto::Header &h, const proto::EnrolRequest &r);
+    Result<ByteView> item(const proto::Peer &peer, const proto::Header &h, const proto::ItemRequest &r);
+    Result<ByteView> update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r);
 
     std::string m_dir;
     Fd m_lock;

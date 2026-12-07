@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // bsecretd: the native socket server (docs/protocols.md §1, §2). It reads each client's identity from
 // the kernel when the client connects, decodes every request (the core decodes it again), and forwards
-// it with the peer to the core over fd 3; the core's replies are routed back by connection number. It
-// holds no keys and links no crypto (a test checks its ELF NEEDED list). One sd-event loop, no threads.
+// it with the peer to the core over fd 3; the core's replies are routed back by connection number. On
+// B.QS's session bus it also serves the Secret Service (SecretService.hpp). It holds no keys and links
+// no crypto (a test checks its ELF NEEDED list). One sd-event loop, no threads.
 #pragma once
 
 #include "base/Bytes.hpp"
 #include "base/Error.hpp"
 #include "base/Fd.hpp"
+#include "SecretService.hpp"
 
 #include <deque>
 #include <map>
@@ -84,6 +86,7 @@ private:
     std::deque<Bytes> m_pending; // Forwards the core's socket could not take yet
     std::vector<uint8_t> m_rx;
     std::vector<uint8_t> m_tx;
+    std::unique_ptr<SecretService> m_secrets; // after m_event: its bus is attached to the loop
 };
 
 } // namespace bsecret::broker

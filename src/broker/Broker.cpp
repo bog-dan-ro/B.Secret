@@ -87,6 +87,8 @@ Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runti
         return fail(Errc::System, ENOMEM);
     b->m_listenSource.reset(listenSource);
     b->m_coreSource.reset(coreSource);
+    Broker *self = b.get();
+    b->m_secrets = SecretService::start(e, [self](ByteView forward) { self->toCore(forward); });
     return b;
 }
 
@@ -144,6 +146,8 @@ void Broker::accept()
         auto c = std::make_unique<Client>();
         c->broker = this;
         c->id = m_next++;
+        if (m_next & SecretService::kConnBit) // the D-Bus calls' numbers
+            m_next = 1;
         c->exe = peer->exe;
         c->pid = static_cast<uint32_t>(peer->pid);
         c->uid = peer->uid;
@@ -252,7 +256,10 @@ void Broker::fromCore()
             sd_event_exit(m_event.get(), 1);
             return;
         }
-        if (const auto it = m_clients.find(back->conn); it != m_clients.end()) {
+        if (back->conn & SecretService::kConnBit) {
+            if (m_secrets)
+                m_secrets->back(back->conn, back->message);
+        } else if (const auto it = m_clients.find(back->conn); it != m_clients.end()) {
             Client &c = *it->second;
             reply(c, back->message);
             if (m_clients.contains(back->conn))

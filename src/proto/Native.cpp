@@ -20,6 +20,27 @@ void id(SpanWriter &out, const SecretId &id)
 
 void body(SpanWriter &, const StatusRequest &) { }
 void body(SpanWriter &, const LockRequest &) { }
+void body(SpanWriter &, const UnlockRequest &) { }
+void body(SpanWriter &out, const ItemRequest &r)
+{
+    id(out, r.id);
+}
+constexpr uint8_t kUpdateAll = kUpdateLabel | kUpdateAttributes | kUpdateValue;
+void body(SpanWriter &out, const UpdateRequest &r)
+{
+    id(out, r.id);
+    if (r.mask == 0 || (r.mask & ~kUpdateAll))
+        return out.fail();
+    out.u8(r.mask);
+    if (r.mask & kUpdateLabel)
+        wire::str16(out, r.label);
+    if (r.mask & kUpdateAttributes)
+        wire::attributes(out, r.attributes);
+    if (r.mask & kUpdateValue) {
+        wire::str8(out, r.contentType);
+        wire::blob32(out, r.value, kMaxValue);
+    }
+}
 void body(SpanWriter &out, const GetRequest &r)
 {
     id(out, r.id);
@@ -81,6 +102,26 @@ Result<Request> readRequest(Op op, Reader &in)
         return StatusRequest{};
     case Op::Lock:
         return LockRequest{};
+    case Op::Unlock:
+        return UnlockRequest{};
+    case Op::Item:
+        return ItemRequest{ wire::secretId(in) };
+    case Op::Update: {
+        UpdateRequest r;
+        r.id = wire::secretId(in);
+        r.mask = in.u8();
+        if (r.mask == 0 || (r.mask & ~kUpdateAll))
+            in.fail();
+        if (r.mask & kUpdateLabel)
+            r.label = wire::str16(in);
+        if (r.mask & kUpdateAttributes)
+            r.attributes = wire::attributes(in);
+        if (r.mask & kUpdateValue) {
+            r.contentType = wire::str8(in);
+            r.value = wire::blob32(in, kMaxValue);
+        }
+        return r;
+    }
     case Op::Get:
         return GetRequest{ wire::secretId(in) };
     case Op::Delete:
@@ -183,9 +224,13 @@ bool answers(Op op, const ReplyBody &body)
         return std::holds_alternative<HmacReply>(body);
     case Op::Derive:
         return std::holds_alternative<DeriveReply>(body);
+    case Op::Item:
+        return std::holds_alternative<ItemReply>(body);
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
+    case Op::Update:
+    case Op::Unlock:
         return std::holds_alternative<EmptyReply>(body);
     }
     return false;
@@ -219,6 +264,7 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                            out.bytes(r.key);
                        },
                        [&](const EmptyReply &) {},
+                       [&](const ItemReply &r) { itemInfo(out, r.item); },
                },
                body);
 }
@@ -264,9 +310,13 @@ ReplyBody readReplyBody(Op op, Reader &in)
             in.fail();
         return DeriveReply{ in.bytes(n) };
     }
+    case Op::Item:
+        return ItemReply{ itemInfo(in) };
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
+    case Op::Update:
+    case Op::Unlock:
         return EmptyReply{};
     }
     in.fail();
@@ -275,16 +325,18 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Enrol);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Unlock);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Enrol));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Unlock));
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Lock) - 1, Request>, LockRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Enrol) - 1, Request>, EnrolRequest>);
+static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Update) - 1, Request>, UpdateRequest>);
+static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Unlock) - 1, Request>, UnlockRequest>);
 
 Op opOf(const Request &request)
 {

@@ -32,6 +32,9 @@ enum class Op : uint16_t {
     Derive = 7,
     Lock = 8,
     Enrol = 9,
+    Item = 10,
+    Update = 11,
+    Unlock = 12,
 };
 
 // Requests.
@@ -85,8 +88,31 @@ struct EnrolRequest
 {
     std::vector<WantedRecipient> recipients; // 1..kMaxEnrol
 };
+// One of the caller's entries, its metadata only.
+struct ItemRequest
+{
+    SecretId id{};
+};
+// Changes one of the caller's entries in place: the id stays. mask: at least one of these bits, no
+// other; only the fields it names are on the wire.
+constexpr uint8_t kUpdateLabel = 1;
+constexpr uint8_t kUpdateAttributes = 2;
+constexpr uint8_t kUpdateValue = 4; // the value and its content type
+struct UpdateRequest
+{
+    SecretId id{};
+    uint8_t mask = 0;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    ByteView value; // <= kMaxValue
+};
+// Unlocks the vault (the unlock prompt if it is locked); nothing else.
+struct UnlockRequest
+{
+};
 using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
-                             DeriveRequest, LockRequest, EnrolRequest>;
+                             DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -97,7 +123,7 @@ struct DecodedRequest
 };
 Result<DecodedRequest> decodeRequest(ByteView message);
 
-// Reply bodies, one per operation (Delete, Lock and Enrol have none).
+// Reply bodies, one per operation (Delete, Lock, Enrol, Update and Unlock have none).
 struct StatusReply
 {
     bool locked = true;
@@ -136,7 +162,12 @@ struct DeriveReply
 struct EmptyReply
 {
 };
-using ReplyBody = std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply>;
+struct ItemReply
+{
+    ItemInfo item;
+};
+using ReplyBody =
+        std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply, ItemReply>;
 
 // An error reply: header || status, nothing else.
 Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);

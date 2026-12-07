@@ -239,6 +239,72 @@ TEST_CASE("Search filters by collection and attributes; Store replace overwrites
     CHECK(rig.vault.reopen().entries.size() == 2);
 }
 
+TEST_CASE("Unlock only unlocks: the prompt while locked, nothing when unlocked; a cancel is Policy")
+{
+    Rig rig;
+    rig.bqs->answer({ cancel(), cancel() }); // the recovery key, then the passphrase
+    CHECK(rig.callError(UnlockRequest{}) == Errc::Policy);
+    CHECK(rig.core->locked());
+    rig.bqs->clear();
+    rig.bqs->answer({ pin(rig.vault.recoveryText) });
+    CHECK_FALSE(rig.call(UnlockRequest{}).status);
+    CHECK_FALSE(rig.core->locked());
+    CHECK(rig.bqs->seen(2).size() == 2); // the prompt and the State note
+    rig.bqs->clear();
+    CHECK_FALSE(rig.call(UnlockRequest{}).status);
+    CHECK(rig.bqs->seen().empty());
+    CHECK(rig.vault.reopen().epoch == 1); // nothing written
+}
+
+TEST_CASE("Item and Update: the caller's own entry only; Update keeps the id, asks no consent")
+{
+    Rig rig;
+    rig.unlock();
+    const SecretId id = rig.store("ssh key", "hunter2");
+    const auto stored = std::get<ItemReply>(rig.call(ItemRequest{ id }).body).item;
+    CHECK(stored.id == id);
+    CHECK(stored.collection == "login");
+    CHECK(stored.label == "ssh key");
+    REQUIRE(stored.attributes.size() == 1);
+    CHECK(stored.contentType == "text/plain");
+    CHECK(stored.created == stored.modified);
+
+    // Another program: NotFound for both, and its Update changes nothing.
+    CHECK(rig.callError(ItemRequest{ id }, kB) == Errc::NotFound);
+    CHECK(rig.callError(UpdateRequest{ id, kUpdateLabel, "mine now", {}, {}, {} }, kB) == Errc::NotFound);
+    CHECK(rig.callError(ItemRequest{ SecretId{} }) == Errc::NotFound);
+
+    CHECK_FALSE(rig.call(UpdateRequest{ id, kUpdateLabel, "renamed", {}, {}, {} }).status);
+    CHECK_FALSE(
+            rig.call(UpdateRequest{ id, kUpdateAttributes, {}, { { "user", "u" }, { "host", "h" } }, {}, {} }).status);
+    CHECK(rig.callError(UpdateRequest{ id, kUpdateAttributes, {}, { { "a", "1" }, { "a", "2" } }, {}, {} })
+          == Errc::Malformed);
+    CHECK_FALSE(rig.call(UpdateRequest{ id, kUpdateValue, {}, {}, "application/octet-stream", view("v2") }).status);
+    CHECK(rig.bqs->seen().empty()); // no consent for writing one's own entry
+
+    const auto item = std::get<ItemReply>(rig.call(ItemRequest{ id }).body).item;
+    CHECK(item.label == "renamed");
+    REQUIRE(item.attributes.size() == 2);
+    CHECK(item.attributes[1].name == "host");
+    CHECK(item.contentType == "application/octet-stream");
+    CHECK(item.created == stored.created);
+    CHECK(item.modified >= stored.modified);
+
+    rig.bqs->answer({ consent(Consent::AllowOnce) });
+    const auto got = rig.call(GetRequest{ id });
+    REQUIRE_FALSE(got.status);
+    CHECK(text(std::get<GetReply>(got.body).value) == "v2");
+
+    // Persisted: one entry, same id, the new value at the last write's record version.
+    const vault::Vault v = rig.vault.reopen();
+    REQUIRE(v.entries.size() == 1);
+    CHECK(v.entries[0].id == id);
+    CHECK(v.entries[0].label == "renamed");
+    // Writes: store (2), label (3), attributes (4), value (5); the value's record is from the last.
+    CHECK(v.epoch == 5);
+    CHECK(v.entries[0].recordVersion == 5);
+}
+
 TEST_CASE("Hmac and Derive work from the value without releasing it, and ask no consent")
 {
     Rig rig;

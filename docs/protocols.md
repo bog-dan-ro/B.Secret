@@ -43,6 +43,9 @@ caller's own entries only.
 | 7 Derive | `id`, info (`u16` length ‖ bytes), length `u8` (1…64) | key: `u8` length (1…64) ‖ HKDF-SHA256(IKM = the value, empty salt, info) |
 | 8 Lock | — | — |
 | 9 Enrol | `u8` count (1…16) × wanted recipient: type `u16` (2 PIV card slot, P-384; 3 TPM; 4 passphrase; 5 recovery key), then for PIV only: slot `u8` (0x82…0x95), label `str8` (≤ 64) | — |
+| 10 Item | `id` | one item, encoded as in `Search` |
+| 11 Update | `id`, `mask u8` (1 label, 2 attributes, 4 value; at least one, no other bit), then only the fields the mask names, in this order: label `str16`, `attributes`, content type `str8` + value `blob32` (≤ 60 KiB) | — |
+| 12 Unlock | — | — |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -57,8 +60,12 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   new TPM PIN or passphrase, and shows the generated recovery key (§3); a no or a cancel at any step
   answers `Policy` and writes nothing. Afterwards the vault is unlocked. The passphrase recipient
   gets the format's default Argon2id cost (ops 3, 256 MiB).
+- `Item` and `Update` act on the caller's own entry only (`NotFound` otherwise). `Update` keeps the id and
+  the creation time, sets the modification time, and writes a new value under a fresh data key; it asks
+  no consent (the caller writes its own entry, as with `Store`). The three ops were added for the Secret
+  Service shim ([secret-service.md](secret-service.md)).
 - A request that needs the master while the vault is locked waits for the unlock prompt; a cancelled
-  prompt answers `Policy`. `Lock` wipes the master.
+  prompt answers `Policy`. `Unlock` does only that. `Lock` wipes the master.
 
 ## 2. Broker ↔ core — the socketpair on `bsecretd`'s fd 3
 

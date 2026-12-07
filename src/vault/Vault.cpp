@@ -311,16 +311,14 @@ Result<Bytes> writeVault(Vault &vault, crypto::Key master)
     return file.take();
 }
 
-Result<SecretId> putSecret(Vault &vault, crypto::Key master, Entry entry, ByteView value)
+namespace {
+
+// Seals value into entry under a fresh data key, at the record version of the vault's next write.
+Result<void> seal(const Vault &vault, crypto::Key master, Entry &entry, ByteView value)
 {
     if (value.size() > kMaxSecret)
         return fail(Errc::TooLarge);
-    if (auto checked = checkEntry(entry); !checked)
-        return std::unexpected(checked.error());
-    crypto::randomBytes(entry.id);
-    entry.created = entry.modified = static_cast<uint64_t>(std::time(nullptr));
     entry.recordVersion = vault.epoch + 1;
-
     auto key = ownerKey(master, vault.id, entry.owner);
     auto dataKey = secureArena().allocate(crypto::kKeySize);
     auto padded = secureArena().allocate(crypto::paddedSize(value.size(), kPadBlock));
@@ -344,10 +342,38 @@ Result<SecretId> putSecret(Vault &vault, crypto::Key master, Entry entry, ByteVi
     const Bytes sealed = crypto::aeadEncrypt(
             padded->span(), recordAad(vault.id, entry.owner, entry.id, entry.recordVersion), nonce, dk);
     entry.record.insert(entry.record.end(), sealed.begin(), sealed.end());
+    return {};
+}
 
+} // namespace
+
+Result<SecretId> putSecret(Vault &vault, crypto::Key master, Entry entry, ByteView value)
+{
+    if (value.size() > kMaxSecret)
+        return fail(Errc::TooLarge);
+    if (auto checked = checkEntry(entry); !checked)
+        return std::unexpected(checked.error());
+    crypto::randomBytes(entry.id);
+    entry.created = entry.modified = static_cast<uint64_t>(std::time(nullptr));
+    if (auto sealed = seal(vault, master, entry, value); !sealed)
+        return std::unexpected(sealed.error());
     const SecretId id = entry.id;
     vault.entries.push_back(std::move(entry));
     return id;
+}
+
+Result<void> setSecret(Vault &vault, crypto::Key master, ByteView owner, const SecretId &id, ByteView value)
+{
+    const auto entry = std::ranges::find_if(
+            vault.entries, [&](const Entry &e) { return e.id == id && std::ranges::equal(e.owner, owner); });
+    if (entry == vault.entries.end())
+        return fail(Errc::NotFound);
+    Entry next = *entry;
+    if (auto sealed = seal(vault, master, next, value); !sealed)
+        return std::unexpected(sealed.error());
+    next.modified = static_cast<uint64_t>(std::time(nullptr));
+    *entry = std::move(next);
+    return {};
 }
 
 Result<SecureBuffer> getSecret(const Vault &vault, crypto::Key master, ByteView owner, const SecretId &id)

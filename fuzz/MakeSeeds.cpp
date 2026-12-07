@@ -78,6 +78,14 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodePrompt(buf, 4, ConfirmEnrolPrompt{ "/usr/bin/bsecret", { { 1, "card" }, { 5, "" } } }));
     ok &= add(encodePrompt(buf, 5, NewSecretPrompt{ 4 }));
     ok &= add(encodePrompt(buf, 6, ShowSecretPrompt{ 5, "AAAQ-EAYE-AUDA-OCAJ-BIFQ-YDIO-B4" }));
+    // The Secret Service shim's ops.
+    ok &= add(encodeRequest(buf, 1, ItemRequest{ id }));
+    ok &= add(encodeRequest(buf, 1,
+                            UpdateRequest{ id, kUpdateLabel | kUpdateAttributes | kUpdateValue, "key", attrs,
+                                           "text/plain", view("value") }));
+    ok &= add(encodeRequest(buf, 1, UpdateRequest{ id, kUpdateValue, {}, {}, "text/plain", view("value") }));
+    ok &= add(encodeRequest(buf, 1, UnlockRequest{}));
+    ok &= add(encodeReply(buf, Op::Item, 1, ItemReply{ item }));
     ok &= add(encodeAnswer(buf, kNewSecretPrompt, 5, UnlockAnswer{ false, view("passphrase") }));
     ok &= add(encodeAnswer(buf, kShowSecretPrompt, 6, Consent::AllowOnce));
     ok &= add(encodeAnswerError(buf, kUnlockPrompt, 2, { Errc::Policy }));
