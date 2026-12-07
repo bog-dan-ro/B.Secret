@@ -6,9 +6,38 @@
 // smartcard or TPM. BSECRET_TEST_CORE overrides the core's path (runs outside the build tree).
 #include "ServiceHarness.hpp"
 
+#include <sstream>
+
 using namespace bsecret;
 using namespace bsecret::proto;
 using namespace bsecret::test;
+
+namespace {
+
+// The child of parent, from /proc/<pid>/stat (readable even for a non-dumpable process): the
+// task/<tid>/children file needs CONFIG_PROC_CHILDREN, which the blade's kernel does not have.
+pid_t childOf(pid_t parent)
+{
+    for (const auto &entry : std::filesystem::directory_iterator("/proc")) {
+        const std::string name = entry.path().filename();
+        if (name.find_first_not_of("0123456789") != std::string::npos)
+            continue;
+        std::ifstream in(entry.path() / "stat");
+        std::string line;
+        std::getline(in, line);
+        const size_t close = line.rfind(')'); // the command name may hold spaces and parentheses
+        if (close == std::string::npos)
+            continue;
+        std::istringstream fields(line.substr(close + 1));
+        std::string state;
+        pid_t ppid = 0;
+        if (fields >> state >> ppid && ppid == parent)
+            return static_cast<pid_t>(std::stoi(name));
+    }
+    return 0;
+}
+
+} // namespace
 
 TEST_CASE("bsecret-core starts bsecretd: socket in a 0700 directory, Status answers through both")
 {
@@ -23,12 +52,9 @@ TEST_CASE("bsecret-core starts bsecretd: socket in a 0700 directory, Status answ
     // Both processes are non-dumpable (PR_SET_DUMPABLE 0): their /proc files belong to root, so no
     // process of the user, this test included, can read their memory or environment.
     if (geteuid() != 0) {
-        const std::string task = "/proc/" + std::to_string(s.core) + "/task/" + std::to_string(s.core);
         REQUIRE(stat(("/proc/" + std::to_string(s.core) + "/environ").c_str(), &st) == 0);
         CHECK(st.st_uid == 0);
-        std::ifstream children(task + "/children");
-        pid_t broker = 0;
-        children >> broker;
+        const pid_t broker = childOf(s.core);
         REQUIRE(broker > 0);
         REQUIRE(stat(("/proc/" + std::to_string(broker) + "/environ").c_str(), &st) == 0);
         CHECK(st.st_uid == 0);
