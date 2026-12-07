@@ -45,8 +45,8 @@ type (u16) ‖ body-before-nonce).
 
 | Type | Recipient | Body before the wrap | KEK |
 |---|---|---|---|
-| 1 | PIV slot, P-256 | slot u8 (retired key-management slot 0x82…0x95 only), alg u8 = 0x11, card public point [65], ephemeral public point [65], label (u8 length ≤ 64, UTF-8) | HKDF(IKM = ECDH x, salt = ephemeral point, info = `"B.Secret v1 piv"` ‖ vault_id ‖ slot) |
-| 2 | PIV slot, P-384 | as type 1 with alg 0x14 and 97-byte points | as type 1 (ECDH x is 48 bytes) |
+| 1 | *retired* (PIV slot, P-256) | was: slot u8, alg u8 = 0x11, card public point [65], ephemeral public point [65], label | **readers refuse it** (`Unsupported`), critical flag or not — see below |
+| 2 | PIV slot, P-384 (the card recipient) | slot u8 (retired key-management slot 0x82…0x95 only; PivApplet implements 0x82…0x8C), alg u8 = 0x14, card public point [97], ephemeral public point [97], label (u8 length ≤ 64, UTF-8) | HKDF(IKM = ECDH x (48 bytes), salt = ephemeral point, info = `"B.Secret v1 piv"` ‖ vault_id ‖ slot) |
 | 3 | TPM 2.0 sealed KEK | public (u16 length ‖ `TPM2B_PUBLIC`), private (u16 length ‖ `TPM2B_PRIVATE`), pcrs u8 = 0. Both structures as tpm2-tss marshals them (TPM byte order inside), non-empty, each unmarshalling to exactly its length | 32 random bytes sealed by the TPM (below) |
 | 4 | Passphrase | salt [16], ops u32 (1…16), memory KiB u32 (8 KiB … 4 GiB) | HKDF(IKM = Argon2id(passphrase, salt, ops, memory), **empty salt**, info = `"B.Secret v1 passphrase"` ‖ vault_id) |
 | 5 | Recovery key | salt [16] | HKDF(IKM = the 128-bit recovery key, salt, info = `"B.Secret v1 recovery"` ‖ vault_id) |
@@ -54,12 +54,18 @@ type (u16) ‖ body-before-nonce).
 The TPM recipient (code: `src/custody/tpm/`) seals its KEK in a keyed-hash object (attributes
 fixedTPM, fixedParent, userWithAuth; dictionary-attack protected) whose authValue is the PIN, 1–32
 bytes of text (the TPM drops trailing zero bytes of an authValue). Its parent is a primary created on
-every use from the TCG SRK template for ECC NIST P-256 (restricted decrypt, AES-128-CFB, noDA, empty
-unique) in the owner hierarchy and flushed afterwards: the same TPM gives the same key until its owner
+every use from a fixed storage template — ECC NIST P-384, AES-256-CFB, restricted decrypt, noDA, empty
+unique — in the owner hierarchy and flushed afterwards: the same TPM gives the same key until its owner
 hierarchy is cleared, which orphans every type 3 recipient. Create and Unseal run in an HMAC session
 salted with that primary, with the PIN and KEK encrypted on the way in and the KEK on the way out.
 The TPM's lockout plays the card's retry counter. `pcrs` is reserved for a PCR policy; v1 readers
 refuse any value but 0.
+
+**Type 1 is retired (2026-12-07).** After NSA's December 2026 guidance — key establishment on P-384 or
+P-521 only, P-256 reported broken — a P-256 wrap in the file is an offline exposure whether or not the
+core ever uses it, so readers refuse a vault that holds one: re-enrol with a P-384 card slot. No v1
+vault in use had one. The TPM custody's primary and session moved from P-256 / AES-128 to P-384 /
+AES-256 at the same time (no type 3 recipient existed either).
 
 Points are uncompressed (`04 ‖ x ‖ y`). The bounds on the Argon2id parameters stop a planted file
 from making the core spin or exhaust memory. The recovery key is shown once as 26 RFC 4648

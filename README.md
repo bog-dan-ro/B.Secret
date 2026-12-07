@@ -37,7 +37,8 @@ ctest reports them skipped without it) and refuse any other TPM. `bsecret-tpm-li
 `device:/dev/tpmrm0`) is the round trip on a real TPM, by hand: one seal and one unseal with the same
 generated PIN, so it never spends a dictionary-attack try.
 
-The PIV tests replay `tests/apdu/slot82-roundtrip.txt`, sessions recorded with the test card.
+The PIV tests replay `tests/apdu/slot83-p384-roundtrip.txt`, sessions recorded with the test card (a
+P-384 key in slot 83).
 `tools/sync-blade.sh tools/blade-piv-live.sh [--readonly]` repeats the live round trip
 (`bsecret-piv-live`: read the slot key, wrap, PIN tries, VERIFY + GENERAL AUTHENTICATE with a card
 reset, PIN tries again) as `bogdan` in a logind seat session, and records it again.
@@ -65,10 +66,10 @@ find, read or use it. `bsecret --help` lists every command.
 | `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed) | libc |
 | `src/identity` | the peer of a connected AF_UNIX socket from the kernel (`SO_PEERPIDFD`, `PIDFD_GET_INFO`, exe through the pidfd) and its owner id `exe:<path>` | libc |
 | `src/proto` | frame codecs of the native API, broker↔core and prompt channels ([docs/protocols.md](docs/protocols.md)) | base |
-| `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, Argon2id, BLAKE2b MAC, padding, P-256 checks and ephemeral ECDH | the only user of libsodium and libcrypto |
+| `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256, Argon2id, BLAKE2b MAC, padding, P-384 checks and ephemeral ECDH | the only user of libsodium and libcrypto |
 | `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
-| `src/custody/piv` | PIV card custody (retired slots 82–95 only) over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
+| `src/custody/piv` | PIV card custody, P-384 keys in retired slots only, over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
 | `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
 | `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event) | base, proto, identity, libsystemd; **no crypto** (tested) |

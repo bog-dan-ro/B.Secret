@@ -360,7 +360,8 @@ TEST_CASE("Enrol: the wanted recipients round trip; count, type and label bounds
     CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{}));
     CHECK_FALSE(
             encodeRequest(buffer(), 1, EnrolRequest{ std::vector<WantedRecipient>(17, { kCustodyRecovery, 0, {} }) }));
-    CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{ { { 2, 0, {} } } })); // P-384: no custody to enrol
+    CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{ { { 1, 0x82, {} } } })); // type 1 (P-256) is retired
+    CHECK_FALSE(decodeRequest(hex("0900 0000 01000000 01 0100 82 00")));
     const std::string longLabel(kMaxCustodyLabel + 1, 'l');
     CHECK_FALSE(encodeRequest(buffer(), 1, EnrolRequest{ { { kCustodyPiv, 0x82, longLabel } } }));
     Bytes count = hex("0900 0000 01000000 00");

@@ -201,12 +201,13 @@ struct VaultDir
         if (!create)
             return;
         vault::Vault v = vault::newVault();
-        const Bytes g = test::hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-                                  "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+        const Bytes g = test::hex(
+                "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+                "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f");
         const SecureBuffer kek = secure(crypto::kKeySize, 0x99);
         if (withCard)
-            v.recipients.push_back(vault::wrapMaster(vault::kTypePivP256,
-                                                     vault::pivPrefix({ 0x82, vault::kAlgP256, g, g, view("card") }),
+            v.recipients.push_back(vault::wrapMaster(vault::kTypePivP384,
+                                                     vault::pivPrefix({ 0x82, vault::kAlgP384, g, g, view("card") }),
                                                      v.id, key(kek), key(master)));
         auto recovery = custody::recoveryRecipient(recoveryKey.span(), v.id, key(master));
         auto passphrase = custody::passphraseRecipient(view(kPassphrase), { 1, 8 }, v.id, key(master));

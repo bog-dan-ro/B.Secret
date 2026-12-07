@@ -70,10 +70,10 @@ public:
         return {};
     }
 
-    // The storage primary from a fixed template: the TCG Provisioning Guidance SRK template for
-    // ECC NIST P-256 (restricted decrypt, AES-128-CFB, noDA, empty unique). Deterministic: the owner
-    // seed and the template give the same key every time, until the owner hierarchy is cleared.
-    // Changing the template orphans every existing type 3 recipient.
+    // The storage primary from a fixed template: ECC NIST P-384 with AES-256-CFB (restricted decrypt,
+    // noDA, empty unique), the curve and key size NSA's CNSA guidance asks for since P-256 was reported
+    // broken (2026-12). Deterministic: the owner seed and the template give the same key every time,
+    // until the owner hierarchy is cleared. Changing the template orphans every type 3 recipient.
     Result<ESYS_TR> primary()
     {
         TPM2B_PUBLIC tmpl{};
@@ -83,10 +83,10 @@ public:
         p.objectAttributes = TPMA_OBJECT_FIXEDTPM | TPMA_OBJECT_FIXEDPARENT | TPMA_OBJECT_SENSITIVEDATAORIGIN
                 | TPMA_OBJECT_USERWITHAUTH | TPMA_OBJECT_NODA | TPMA_OBJECT_RESTRICTED | TPMA_OBJECT_DECRYPT;
         p.parameters.eccDetail.symmetric.algorithm = TPM2_ALG_AES;
-        p.parameters.eccDetail.symmetric.keyBits.aes = 128;
+        p.parameters.eccDetail.symmetric.keyBits.aes = 256;
         p.parameters.eccDetail.symmetric.mode.aes = TPM2_ALG_CFB;
         p.parameters.eccDetail.scheme.scheme = TPM2_ALG_NULL;
-        p.parameters.eccDetail.curveID = TPM2_ECC_NIST_P256;
+        p.parameters.eccDetail.curveID = TPM2_ECC_NIST_P384;
         p.parameters.eccDetail.kdf.scheme = TPM2_ALG_NULL;
         TPM2B_SENSITIVE_CREATE none{};
         TPM2B_DATA outside{};
@@ -107,7 +107,7 @@ public:
     {
         TPMT_SYM_DEF symmetric{};
         symmetric.algorithm = TPM2_ALG_AES;
-        symmetric.keyBits.aes = 128;
+        symmetric.keyBits.aes = 256;
         symmetric.mode.aes = TPM2_ALG_CFB;
         ESYS_TR handle = ESYS_TR_NONE;
         const TSS2_RC rc = Esys_StartAuthSession(m_esys, key, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,

@@ -115,40 +115,42 @@ TEST_CASE("Argon2id: deterministic per salt, refuses zero passes")
 
 namespace {
 // The P-256 generator.
-const Bytes kG = hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-                     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
-std::span<const uint8_t, kP256PointSize> point(const Bytes &b)
+// The P-384 generator (FIPS 186-4 D.1.2.4).
+const Bytes kG =
+        hex("04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f");
+std::span<const uint8_t, kP384PointSize> point(const Bytes &b)
 {
-    return std::span<const uint8_t>(b).first<kP256PointSize>();
+    return std::span<const uint8_t>(b).first<kP384PointSize>();
 }
 } // namespace
 
-TEST_CASE("P-256 point validation")
+TEST_CASE("P-384 point validation")
 {
-    CHECK(p256Valid(point(kG)));
+    CHECK(p384Valid(point(kG)));
     Bytes off = kG;
-    off[64] ^= 1;
-    CHECK_FALSE(p256Valid(point(off)));
+    off[96] ^= 1;
+    CHECK_FALSE(p384Valid(point(off)));
     Bytes compressedTag = kG;
     compressedTag[0] = 0x02;
-    CHECK_FALSE(p256Valid(point(compressedTag)));
-    CHECK_FALSE(p256Valid(point(Bytes(65, 0))));
+    CHECK_FALSE(p384Valid(point(compressedTag)));
+    CHECK_FALSE(p384Valid(point(Bytes(97, 0))));
 }
 
-TEST_CASE("P-256 ephemeral ECDH: with the generator as peer, the secret is the ephemeral x")
+TEST_CASE("P-384 ephemeral ECDH: with the generator as peer, the secret is the ephemeral x")
 {
     // ECDH(e, G) = x(e*G) = x(ephemeral public point): checks the derivation without a private key.
-    std::array<uint8_t, kP256PointSize> eph1, eph2;
-    std::array<uint8_t, kP256SecretSize> s1, s2;
-    REQUIRE(p256Ephemeral(point(kG), eph1, s1));
-    REQUIRE(p256Ephemeral(point(kG), eph2, s2));
+    std::array<uint8_t, kP384PointSize> eph1, eph2;
+    std::array<uint8_t, kP384SecretSize> s1, s2;
+    REQUIRE(p384Ephemeral(point(kG), eph1, s1));
+    REQUIRE(p384Ephemeral(point(kG), eph2, s2));
     CHECK(eph1[0] == 0x04);
     CHECK(std::equal(s1.begin(), s1.end(), eph1.begin() + 1));
     CHECK(std::equal(s2.begin(), s2.end(), eph2.begin() + 1));
     CHECK(eph1 != eph2);
-    CHECK(p256Valid(eph1));
+    CHECK(p384Valid(eph1));
 
     Bytes off = kG;
-    off[64] ^= 1;
-    CHECK_FALSE(p256Ephemeral(point(off), eph1, s1));
+    off[96] ^= 1;
+    CHECK_FALSE(p384Ephemeral(point(off), eph1, s1));
 }

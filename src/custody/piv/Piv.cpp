@@ -150,11 +150,11 @@ Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot)
     const auto alg = findTlv(data, 0x01);
     const auto publicKey = findTlv(data, 0x04);
     const auto point = publicKey ? findTlv(*publicKey, 0x86) : std::nullopt;
-    if (!alg || alg->size() != 1 || (*alg)[0] != vault::kAlgP256 || !point || point->size() != crypto::kP256PointSize)
-        return fail(Errc::Unsupported);
-    SlotKey key{ slot, vault::kAlgP256, {} };
+    if (!alg || alg->size() != 1 || (*alg)[0] != vault::kAlgP384 || !point || point->size() != crypto::kP384PointSize)
+        return fail(Errc::Unsupported, alg && alg->size() == 1 ? (*alg)[0] : 0); // e.g. a P-256 key (0x11)
+    SlotKey key{ slot, vault::kAlgP384, {} };
     std::ranges::copy(*point, key.point.begin());
-    if (!crypto::p256Valid(key.point))
+    if (!crypto::p384Valid(key.point))
         return fail(Errc::Malformed);
     return key;
 }
@@ -170,23 +170,23 @@ Result<int> pinTries(ApduTransport &card)
 
 Result<vault::Recipient> wrap(const SlotKey &key, ByteView label, const vault::VaultId &id, crypto::Key master)
 {
-    if (key.alg != vault::kAlgP256)
+    if (key.alg != vault::kAlgP384)
         return fail(Errc::Unsupported);
     if (!retiredSlot(key.slot))
         return fail(Errc::Policy);
     if (label.size() > vault::kMaxLabel)
         return fail(Errc::Malformed);
-    std::array<uint8_t, crypto::kP256PointSize> ephemeral;
-    auto shared = secureArena().allocate(crypto::kP256SecretSize);
+    std::array<uint8_t, crypto::kP384PointSize> ephemeral;
+    auto shared = secureArena().allocate(crypto::kP384SecretSize);
     if (!shared)
         return std::unexpected(shared.error());
-    if (!crypto::p256Ephemeral(key.point, ephemeral, shared->span().first<crypto::kP256SecretSize>()))
+    if (!crypto::p384Ephemeral(key.point, ephemeral, shared->span().first<crypto::kP384SecretSize>()))
         return fail(Errc::Malformed);
     auto kek = kekFor(shared->span(), ephemeral, id, key.slot);
     if (!kek)
         return std::unexpected(kek.error());
     const Bytes prefix = vault::pivPrefix({ key.slot, key.alg, key.point, ephemeral, label });
-    return vault::wrapMaster(vault::kTypePivP256, prefix, id, kek->span().first<crypto::kKeySize>(), master);
+    return vault::wrapMaster(vault::kTypePivP384, prefix, id, kek->span().first<crypto::kKeySize>(), master);
 }
 
 Result<SecureBuffer> unwrap(ApduTransport &card, ByteView pin, int triesShown, const vault::Recipient &r,
@@ -195,11 +195,9 @@ Result<SecureBuffer> unwrap(ApduTransport &card, ByteView pin, int triesShown, c
     const auto body = vault::parsePiv(r);
     if (!body)
         return fail(Errc::NotFound);
-    if (body->alg != vault::kAlgP256)
-        return fail(Errc::Unsupported); // P-384 (type 2) has no custody yet
     if (pin.size() < 6 || pin.size() > kPinMax)
         return fail(Errc::Malformed);
-    if (!crypto::p256Valid(body->ephemeralPoint.first<crypto::kP256PointSize>()))
+    if (!crypto::p384Valid(body->ephemeralPoint.first<crypto::kP384PointSize>()))
         return fail(Errc::Malformed); // never send the card a point off the curve
 
     auto verify = secureArena().allocate(5 + kPinMax);
@@ -212,10 +210,10 @@ Result<SecureBuffer> unwrap(ApduTransport &card, ByteView pin, int triesShown, c
     std::ranges::copy(pin, verify->data() + 5);
 
     // 00 87 alg slot Lc { 7C L { 82 00 (response placeholder) 85 L <ephemeral point> } } Le
-    constexpr uint8_t kInner = 2 + 2 + crypto::kP256PointSize;
+    constexpr uint8_t kInner = 2 + 2 + crypto::kP384PointSize; // 101: short BER lengths throughout
     Writer ga;
     for (uint8_t b : { uint8_t{ 0x00 }, uint8_t{ 0x87 }, body->alg, body->slot, uint8_t{ 2 + kInner }, uint8_t{ 0x7C },
-                       kInner, uint8_t{ 0x82 }, uint8_t{ 0x00 }, uint8_t{ 0x85 }, uint8_t{ crypto::kP256PointSize } })
+                       kInner, uint8_t{ 0x82 }, uint8_t{ 0x00 }, uint8_t{ 0x85 }, uint8_t{ crypto::kP384PointSize } })
         ga.u8(b);
     ga.bytes(body->ephemeralPoint);
     ga.u8(0x00);
@@ -244,7 +242,7 @@ Result<SecureBuffer> unwrap(ApduTransport &card, ByteView pin, int triesShown, c
             return fail(Errc::CardStatus, answer->sw);
         const auto dynamic = findTlv(response->span().first(answer->length), 0x7C);
         const auto secret = dynamic ? findTlv(*dynamic, 0x82) : std::nullopt;
-        if (!secret || secret->size() != crypto::kP256SecretSize)
+        if (!secret || secret->size() != crypto::kP384SecretSize)
             return fail(Errc::Malformed);
         return *secret;
     });

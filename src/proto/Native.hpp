@@ -13,8 +13,9 @@ constexpr size_t kMaxValue = 60 * 1024;
 constexpr size_t kMacSize = 32;
 constexpr size_t kMaxDerived = 64;
 
-// The vault's recipient types (vault/Recipient.hpp), as Enrol names them.
-constexpr uint16_t kCustodyPiv = 1;
+// The vault's recipient types (vault/Recipient.hpp), as Enrol names them. The card is a P-384 slot
+// (type 2); type 1, P-256, is retired.
+constexpr uint16_t kCustodyPiv = 2;
 constexpr uint16_t kCustodyTpm = 3;
 constexpr uint16_t kCustodyPassphrase = 4;
 constexpr uint16_t kCustodyRecovery = 5;

@@ -12,7 +12,7 @@
 
 namespace bsecret::core {
 
-static_assert(proto::kCustodyPiv == vault::kTypePivP256 && proto::kCustodyTpm == vault::kTypeTpm
+static_assert(proto::kCustodyPiv == vault::kTypePivP384 && proto::kCustodyTpm == vault::kTypeTpm
               && proto::kCustodyPassphrase == vault::kTypePassphrase
               && proto::kCustodyRecovery == vault::kTypeRecovery);
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// bsecret-piv-live: one wrap -> unlock -> reset round trip on a real card, slot 82 only.
+// bsecret-piv-live: one wrap -> unlock -> reset round trip on a real card, slot 83 (P-384) only.
 //   bsecret-piv-live [--readonly] [--record FILE] < pin
 // readSlotKey, wrap a random master (host only), pinTries, unwrap (VERIFY + GENERAL
 // AUTHENTICATE, card reset), pinTries again: the PIN must not be verified any more.
@@ -21,7 +21,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr uint8_t kSlot = 0x82;
+constexpr uint8_t kSlot = 0x83; // a P-384 test key on the test card
 constexpr int kFullCounter = 5;
 
 double since(Clock::time_point t0)
@@ -93,7 +93,7 @@ int main(int argc, char **argv)
     auto recipient = piv::wrap(*key, view("live test"), id, master->span().first<crypto::kKeySize>());
     if (!recipient)
         return failed("wrap", recipient.error());
-    std::printf("  %-28s %8.1f ms  (host only)\n", "wrap master to slot 82", since(t0));
+    std::printf("  %-28s %8.1f ms  (host only)\n", "wrap master to slot 83", since(t0));
 
     t0 = Clock::now();
     auto tries = piv::pinTries(card);

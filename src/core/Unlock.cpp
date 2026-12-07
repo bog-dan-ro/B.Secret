@@ -15,7 +15,7 @@ namespace {
 bool usable(const vault::Recipient &r, const Custodies &c)
 {
     switch (r.type) {
-    case vault::kTypePivP256:
+    case vault::kTypePivP384:
         return c.card != nullptr;
     case vault::kTypeTpm:
 #ifdef BSECRET_HAVE_TPM
@@ -27,7 +27,7 @@ bool usable(const vault::Recipient &r, const Custodies &c)
     case vault::kTypeRecovery:
         return true;
     default:
-        return false; // P-384 has no custody yet; unknown types are kept, not opened
+        return false; // unknown types are kept, not opened
     }
 }
 
@@ -43,7 +43,7 @@ std::string_view label(const vault::Recipient &r)
 // second PIN does not change.
 bool retry(const vault::Recipient &r, Errc e)
 {
-    if (r.type == vault::kTypePivP256 || r.type == vault::kTypeTpm)
+    if (r.type == vault::kTypePivP384 || r.type == vault::kTypeTpm)
         return e == Errc::PinRefused || e == Errc::Malformed;
     return e == Errc::AuthFailed || e == Errc::Malformed;
 }
@@ -52,7 +52,7 @@ Result<SecureBuffer> unwrap(const vault::Recipient &r, ByteView secret, int trie
                             const Custodies &c)
 {
     switch (r.type) {
-    case vault::kTypePivP256:
+    case vault::kTypePivP384:
         return piv::unwrap(*c.card, secret, tries, r, id);
 #ifdef BSECRET_HAVE_TPM
     case vault::kTypeTpm:
@@ -80,7 +80,7 @@ Result<SecureBuffer> unlockMaster(const vault::Outer &outer, Prompter &prompter,
             continue;
         for (;;) {
             int tries = proto::kTriesUnknown;
-            if (r.type == vault::kTypePivP256) {
+            if (r.type == vault::kTypePivP384) {
                 auto left = piv::pinTries(*custodies.card);
                 if (!left || *left == 0)
                     break; // no card, another card's error, or blocked: the next recipient

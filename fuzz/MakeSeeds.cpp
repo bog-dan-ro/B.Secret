@@ -113,15 +113,16 @@ int main(int argc, char **argv)
         return 1;
     v.recipients.push_back(std::move(*recovery));
     v.recipients.push_back(std::move(*passphrase));
-    // PIV-shaped: the P-256 generator as both points (unwrappable only with kek, which is dropped).
+    // PIV-shaped: the P-384 generator as both points (unwrappable only with kek, which is dropped).
     Bytes g = { 0x04 };
-    for (const char *half : { "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-                              "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5" }) {
-        for (size_t i = 0; i < 64; i += 2)
+    for (const char *half :
+         { "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+           "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f" }) {
+        for (size_t i = 0; i < 96; i += 2)
             g.push_back(static_cast<uint8_t>(std::stoi(std::string(half + i, 2), nullptr, 16)));
     }
-    const Bytes piv = pivPrefix({ 0x82, kAlgP256, g, g, view("seed card") });
-    v.recipients.push_back(wrapMaster(kTypePivP256, piv, v.id, kek->span().first<crypto::kKeySize>(), m));
+    const Bytes piv = pivPrefix({ 0x82, kAlgP384, g, g, view("seed card") });
+    v.recipients.push_back(wrapMaster(kTypePivP384, piv, v.id, kek->span().first<crypto::kKeySize>(), m));
     // TPM-shaped: a TPM2B_PUBLIC of a sealed keyed-hash object as the TSS marshals it (big-endian:
     // size, type KEYEDHASH, nameAlg SHA-256, attributes fixedTPM|fixedParent|userWithAuth, empty
     // policy, scheme NULL, unique = 32-byte digest) and a TPM2B_PRIVATE of 158 opaque bytes.

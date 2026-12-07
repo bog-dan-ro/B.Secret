@@ -14,8 +14,8 @@ namespace bsecret::vault {
 
 using VaultId = std::array<uint8_t, 16>;
 
-constexpr uint16_t kTypePivP256 = 1;
-constexpr uint16_t kTypePivP384 = 2;
+constexpr uint16_t kTypePivP256 = 1; // retired 2026-12 (P-256): readers refuse it, see vault-format.md
+constexpr uint16_t kTypePivP384 = 2; // the card recipient
 constexpr uint16_t kTypeTpm = 3;
 constexpr uint16_t kTypePassphrase = 4;
 constexpr uint16_t kTypeRecovery = 5;
@@ -40,9 +40,8 @@ Recipient wrapMaster(uint16_t type, ByteView prefix, const VaultId &id, crypto::
 // Errc::AuthFailed: wrong KEK, or the recipient or vault id was changed.
 Result<SecureBuffer> unwrapMaster(const Recipient &r, const VaultId &id, crypto::Key kek);
 
-// Types 1 and 2: slot u8 (a retired key-management slot, 82..95), alg u8 (0x11 P-256, 0x14 P-384),
-// card public point, ephemeral public point (65 or 97 bytes each), label (u8 length, <= 64).
-constexpr uint8_t kAlgP256 = 0x11;
+// Type 2: slot u8 (a retired key-management slot, 82..95), alg u8 (0x14, P-384), card public point
+// and ephemeral public point (97 bytes each), label (u8 length, <= 64). Type 1 (P-256) is refused.
 constexpr uint8_t kAlgP384 = 0x14;
 constexpr uint8_t kFirstRetiredSlot = 0x82;
 constexpr uint8_t kLastRetiredSlot = 0x95;
@@ -86,7 +85,8 @@ Bytes tpmPrefix(const TpmBody &body);
 std::optional<ByteView> parseRecoverySalt(const Recipient &r);
 
 // Checks a recipient read from a file: a known type must have its exact layout, an unknown one
-// must not be critical.
+// must not be critical, and a retired one (type 1) is Unsupported: its wrap is an offline exposure
+// whether or not it is used.
 Result<void> checkRecipient(const Recipient &r);
 
 } // namespace bsecret::vault

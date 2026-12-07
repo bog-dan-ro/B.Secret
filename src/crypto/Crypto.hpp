@@ -18,8 +18,8 @@ constexpr size_t kNonceSize = 24;
 constexpr size_t kTagSize = 16;
 constexpr size_t kMacSize = 32;
 constexpr size_t kSaltSize = 16;
-constexpr size_t kP256PointSize = 65;
-constexpr size_t kP256SecretSize = 32;
+constexpr size_t kP384PointSize = 97;
+constexpr size_t kP384SecretSize = 48;
 
 using Key = std::span<const uint8_t, kKeySize>;
 using Nonce = std::span<const uint8_t, kNonceSize>;
@@ -57,12 +57,12 @@ constexpr size_t paddedSize(size_t n, size_t block)
 // The data length of a padded buffer, or nothing if the padding is invalid.
 std::optional<size_t> unpad(ByteView buf, size_t block);
 
-// An uncompressed P-256 point (04 || x || y) that is on the curve and not the identity.
-[[nodiscard]] bool p256Valid(std::span<const uint8_t, kP256PointSize> point);
-// ECDH with a fresh key pair whose private half is gone when this returns: writes its public
+// An uncompressed P-384 point (04 || x || y) that is on the curve and not the identity.
+[[nodiscard]] bool p384Valid(std::span<const uint8_t, kP384PointSize> point);
+// ECDH with a fresh P-384 key pair whose private half is gone when this returns: writes its public
 // point and the x coordinate of the shared point. False if peer is not a valid point.
-[[nodiscard]] bool p256Ephemeral(std::span<const uint8_t, kP256PointSize> peer,
-                                 std::span<uint8_t, kP256PointSize> ephemeralPublic,
-                                 std::span<uint8_t, kP256SecretSize> shared);
+[[nodiscard]] bool p384Ephemeral(std::span<const uint8_t, kP384PointSize> peer,
+                                 std::span<uint8_t, kP384PointSize> ephemeralPublic,
+                                 std::span<uint8_t, kP384SecretSize> shared);
 
 } // namespace bsecret::crypto

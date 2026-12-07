@@ -42,7 +42,7 @@ caller's own entries only.
 | 6 Hmac | `id`, data `blob32` (≤ 60 KiB) | 32 bytes: HMAC-SHA256(key = the secret's value, data) |
 | 7 Derive | `id`, info (`u16` length ‖ bytes), length `u8` (1…64) | key: `u8` length (1…64) ‖ HKDF-SHA256(IKM = the value, empty salt, info) |
 | 8 Lock | — | — |
-| 9 Enrol | `u8` count (1…16) × wanted recipient: type `u16` (1 PIV, 3 TPM, 4 passphrase, 5 recovery key), then for PIV only: slot `u8` (0x82…0x95), label `str8` (≤ 64) | — |
+| 9 Enrol | `u8` count (1…16) × wanted recipient: type `u16` (2 PIV card slot, P-384; 3 TPM; 4 passphrase; 5 recovery key), then for PIV only: slot `u8` (0x82…0x95), label `str8` (≤ 64) | — |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -52,7 +52,8 @@ caller's own entries only.
   programs). `Hmac` and `Derive` are Tier 0: the value never leaves the core.
 - `Enrol` creates the vault, only when there is none (`Policy` otherwise), with the recipients in the
   order given (the order the core later tries them in). A duplicate custody or slot is `Malformed`; a
-  custody this machine lacks (no card reader, no TPM) `Unsupported`. B.QS confirms the set, takes a
+  custody this machine lacks (no card reader, no TPM) `Unsupported`, and so is a card slot that does
+not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B.QS confirms the set, takes a
   new TPM PIN or passphrase, and shows the generated recovery key (§3); a no or a cancel at any step
   answers `Policy` and writes nothing. Afterwards the vault is unlocked. The passphrase recipient
   gets the format's default Argon2id cost (ops 3, 256 MiB).

@@ -25,7 +25,7 @@ target_link_libraries(bsecret_proto PUBLIC bsecret_base)
 # The only library that may include sodium.h or openssl/*.
 add_library(bsecret_crypto STATIC
     crypto/Crypto.hpp
-    crypto/P256.cpp
+    crypto/P384.cpp
     crypto/Sodium.cpp)
 target_link_libraries(bsecret_crypto PUBLIC bsecret_base PRIVATE PkgConfig::sodium OpenSSL::Crypto)
 

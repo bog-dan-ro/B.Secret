@@ -102,7 +102,7 @@ TEST_CASE("Status while locked lists the vault's custodies and prompts nothing")
     REQUIRE_FALSE(r.status);
     const auto &s = std::get<StatusReply>(r.body);
     CHECK(s.locked);
-    CHECK(s.custodies == std::vector<uint16_t>{ vault::kTypePivP256, vault::kTypeRecovery, vault::kTypePassphrase });
+    CHECK(s.custodies == std::vector<uint16_t>{ vault::kTypePivP384, vault::kTypeRecovery, vault::kTypePassphrase });
     CHECK(rig.bqs->seen().empty());
 }
 

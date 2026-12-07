@@ -245,10 +245,10 @@ TEST_CASE("Recipients: unknown non-critical kept, unknown critical refused, PIV 
     f.vault.recipients[1] = Recipient{ 0x7777, 0, Bytes(kWrapSize - 1) };
     CHECK(outerError(f.write()) == Errc::Malformed);
 
-    Bytes point(65, 0x11);
+    Bytes point(97, 0x11);
     point[0] = 0x04;
-    PivBody piv{ 0x82, kAlgP256, point, point, view("main card") };
-    Recipient r{ kTypePivP256, 0, pivPrefix(piv) };
+    PivBody piv{ 0x82, kAlgP384, point, point, view("main card") };
+    Recipient r{ kTypePivP384, 0, pivPrefix(piv) };
     r.body.resize(r.body.size() + kWrapSize);
     CHECK(checkRecipient(r));
     for (int slot : { 0x81, 0x96, 0x9A, 0x9C, 0x9D }) {
@@ -258,10 +258,27 @@ TEST_CASE("Recipients: unknown non-critical kept, unknown critical refused, PIV 
         CHECK(checkRecipient(r).error().code == Errc::Malformed);
     }
     piv.slot = 0x82;
-    piv.alg = kAlgP384;
+    piv.alg = 0x11; // a P-256 algorithm byte in a type 2 body
     r.body = pivPrefix(piv);
     r.body.resize(r.body.size() + kWrapSize);
     CHECK_FALSE(checkRecipient(r));
+
+    // Type 1 (P-256) is retired: refused whatever its body, critical or not, so a vault holding one
+    // does not open.
+    Bytes p256(65, 0x11);
+    p256[0] = 0x04;
+    Writer body;
+    for (uint8_t b : { uint8_t{ 0x82 }, uint8_t{ 0x11 } })
+        body.u8(b);
+    body.bytes(p256);
+    body.bytes(p256);
+    body.u8(0);
+    Recipient old{ kTypePivP256, 0, body.take() };
+    old.body.resize(old.body.size() + kWrapSize);
+    CHECK(checkRecipient(old).error().code == Errc::Unsupported);
+    CHECK_FALSE(parsePiv(old));
+    f.vault.recipients[1] = old;
+    CHECK(outerError(f.write()) == Errc::Unsupported);
 }
 
 TEST_CASE("TPM recipient codec: u16 length || TPM2B_PUBLIC, u16 length || TPM2B_PRIVATE, pcrs u8 = 0")

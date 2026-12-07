@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // TPM 2.0 custody (recipient type 3), through tpm2-tss ESYS. A random 32-byte KEK is sealed in a
 // keyed-hash object whose authValue is the PIN, under a primary created on demand from a fixed
-// ECC P-256 storage template in the owner hierarchy (same TPM, same key: nothing is persisted, and
+// ECC P-384 / AES-256 storage template in the owner hierarchy (same TPM, same key: nothing is persisted, and
 // every handle is flushed). The sealed object is dictionary-attack protected: the TPM's lockout
 // plays the card's retry counter. Create, Load and Unseal run in an HMAC session salted with the
 // primary; Create sends the PIN and the KEK encrypted, Unseal returns the KEK encrypted, and the

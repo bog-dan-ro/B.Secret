@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The PIV custody against ReplayTransport: hand-written sessions pin the APDU encodings and the
-// refusal paths; tests/apdu/slot82-roundtrip.txt is a recorded session with the real card.
+// refusal paths; tests/apdu/slot83-p384-roundtrip.txt is a recorded session with the real card (a
+// P-384 key in slot 83 of the test card).
 #include "TestUtil.hpp"
 #include "Transcript.hpp"
 #include "custody/piv/Piv.hpp"
 
 #include <cstdlib>
+#include <format>
 
 using namespace bsecret;
 using namespace bsecret::test;
@@ -16,9 +18,10 @@ namespace {
 const Bytes kSelect = hex("00a404000ba000000308000010000100");
 const Bytes kEmptyVerify = hex("00200080");
 const Bytes kVerify123456 = hex("0020008008 313233343536 ffff");
-// The P-256 generator, standing in for a card's public key in host-only wraps.
-const Bytes kG = hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-                     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+// The P-384 generator, standing in for a card's public key in host-only wraps.
+const Bytes kG =
+        hex("04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f");
 
 std::string dataDir()
 {
@@ -47,7 +50,7 @@ struct Wrapped
 
     Wrapped()
     {
-        SlotKey key{ 0x82, vault::kAlgP256, {} };
+        SlotKey key{ 0x82, vault::kAlgP384, {} };
         std::ranges::copy(kG, key.point.begin());
         auto r = piv::wrap(key, view("test"), id, master.span().first<crypto::kKeySize>());
         REQUIRE(r);
@@ -60,10 +63,10 @@ struct Wrapped
         return Bytes(e.begin(), e.end());
     }
 
-    // 00 87 11 82 47 7C 45 82 00 85 41 <ephemeral point> 00, as the spike sent it.
+    // 00 87 14 82 67 7C 65 82 00 85 61 <ephemeral point> 00: the spike's command with P-384 lengths.
     Bytes generalAuthenticate() const
     {
-        Bytes ga = hex("0087118247 7c45 8200 8541");
+        Bytes ga = hex("0087148267 7c65 8200 8561");
         const Bytes e = ephemeral();
         ga.insert(ga.end(), e.begin(), e.end());
         ga.push_back(0x00);
@@ -130,7 +133,7 @@ TEST_CASE("The PIN counter changed since the prompt: no VERIFY")
     checkReplayed(blocked);
 }
 
-TEST_CASE("GENERAL AUTHENTICATE bytes as the spike's; a bad answer still ends with a reset")
+TEST_CASE("GENERAL AUTHENTICATE bytes (P-384); a bad answer still ends with a reset")
 {
     Wrapped w;
     const std::vector<Event> start = { open(), apdu(kSelect, "9000"), apdu(kEmptyVerify, "63c5"),
@@ -157,9 +160,14 @@ TEST_CASE("GENERAL AUTHENTICATE bytes as the spike's; a bad answer still ends wi
     checkReplayed(broken);
 
     // A well-formed answer with the wrong secret: the KEK is wrong, the wrap does not open.
-    ReplayTransport wrongSecret(session(apdu(w.generalAuthenticate(), "7c228220" + std::string(64, 'a') + "9000")));
+    ReplayTransport wrongSecret(session(apdu(w.generalAuthenticate(), "7c328230" + std::string(96, 'a') + "9000")));
     CHECK(unwrapError(wrongSecret, w) == Errc::AuthFailed);
     checkReplayed(wrongSecret);
+
+    // A P-256-sized secret (32 bytes) from the card: refused, not used.
+    ReplayTransport shortSecret(session(apdu(w.generalAuthenticate(), "7c228220" + std::string(64, 'a') + "9000")));
+    CHECK(unwrapError(shortSecret, w) == Errc::Malformed);
+    checkReplayed(shortSecret);
 }
 
 TEST_CASE("Refused before any APDU: PIN length, slot, ephemeral point off the curve")
@@ -172,28 +180,51 @@ TEST_CASE("Refused before any APDU: PIN length, slot, ephemeral point off the cu
         CHECK(piv::readSlotKey(card, static_cast<uint8_t>(slot)).error().code == Errc::Policy);
 
     Bytes offCurve = kG;
-    offCurve[64] ^= 1;
-    vault::Recipient bad{ vault::kTypePivP256, 0,
-                          vault::pivPrefix({ 0x82, vault::kAlgP256, kG, offCurve, view("bad") }) };
+    offCurve[96] ^= 1;
+    vault::Recipient bad{ vault::kTypePivP384, 0,
+                          vault::pivPrefix({ 0x82, vault::kAlgP384, kG, offCurve, view("bad") }) };
     bad.body.resize(bad.body.size() + vault::kWrapSize);
     CHECK(piv::unwrap(card, view("123456"), 5, bad, w.id).error().code == Errc::Malformed);
 
-    SlotKey key{ 0x9A, vault::kAlgP256, {} };
+    SlotKey key{ 0x9A, vault::kAlgP384, {} };
     std::ranges::copy(kG, key.point.begin());
     CHECK(piv::wrap(key, view("x"), w.id, w.master.span().first<crypto::kKeySize>()).error().code == Errc::Policy);
     CHECK(card.opened() == 0);
     checkReplayed(card);
 }
 
+TEST_CASE("Slot key: a P-384 key is read; a P-256 key is refused (retired)")
+{
+    const Bytes getMetadata = hex("00f70083");
+    // 01 01 <alg> | 04 L { 86 L <point> }
+    std::string p384 = "010114 0463 8661";
+    for (uint8_t b : kG)
+        p384 += std::format("{:02x}", b);
+    ReplayTransport card({ open(), apdu(kSelect, "9000"), apdu(getMetadata, p384 + "9000"), close(false) });
+    auto key = piv::readSlotKey(card, 0x83);
+    REQUIRE(key);
+    CHECK(key->alg == vault::kAlgP384);
+    CHECK(std::ranges::equal(key->point, kG));
+    checkReplayed(card);
+
+    const std::string p256 = "010111 0443 8641 04" + std::string(128, '1');
+    ReplayTransport old({ open(), apdu(kSelect, "9000"), apdu(getMetadata, p256 + "9000"), close(false) });
+    auto refused = piv::readSlotKey(old, 0x83);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().code == Errc::Unsupported);
+    CHECK(refused.error().detail == 0x11);
+    checkReplayed(old);
+}
+
 namespace {
 
-// tests/apdu/slot82-roundtrip.txt, recorded by bsecret-piv-live on the blade (test card, slot 82):
+// tests/apdu/slot83-p384-roundtrip.txt, recorded by bsecret-piv-live on the blade (test card, slot 83):
 // readSlotKey, pinTries, unwrap, pinTries, with the vault id, recipient, master and PIN it used.
 struct Recorded
 {
-    Transcript t = parseTranscript(readFile(dataDir() + "/slot82-roundtrip.txt"));
+    Transcript t = parseTranscript(readFile(dataDir() + "/slot83-p384-roundtrip.txt"));
     vault::VaultId id{};
-    vault::Recipient recipient{ vault::kTypePivP256, 0, t.values["recipient"] };
+    vault::Recipient recipient{ vault::kTypePivP384, 0, t.values["recipient"] };
     SecureBuffer pin = secure(t.values["pin"]);
 
     Recorded()
@@ -220,11 +251,11 @@ struct Recorded
 
 } // namespace
 
-TEST_CASE("Recorded slot-82 round trip: key, tries, unwrap with reset, PIN not verified after")
+TEST_CASE("Recorded slot-83 (P-384) round trip: key, tries, unwrap with reset, PIN not verified after")
 {
     Recorded r;
     ReplayTransport card(r.t.events);
-    auto key = piv::readSlotKey(card, 0x82);
+    auto key = piv::readSlotKey(card, 0x83);
     REQUIRE(key);
     const auto body = vault::parsePiv(r.recipient);
     REQUIRE(body);
@@ -255,7 +286,7 @@ TEST_CASE("Recorded unwrap session, tampered: another vault id, or a changed car
     std::vector<Event> events = r.session(2);
     for (Event &e : events) {
         if (e.kind == Event::Exchange && e.command.size() > 1 && e.command[1] == 0x87)
-            e.response[4] ^= 0x01; // first byte of the shared secret (7C 22 82 20 <secret>)
+            e.response[4] ^= 0x01; // first byte of the shared secret (7C 32 82 30 <secret>)
     }
     ReplayTransport changed(events);
     CHECK(piv::unwrap(changed, r.pin.span(), 5, r.recipient, r.id).error().code == Errc::AuthFailed);

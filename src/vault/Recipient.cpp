@@ -14,10 +14,7 @@ Bytes wrapAad(uint16_t type, ByteView prefix, const VaultId &id)
     return w.take();
 }
 
-size_t pointSize(uint8_t alg)
-{
-    return alg == kAlgP256 ? 65 : alg == kAlgP384 ? 97 : 0;
-}
+constexpr size_t kPointSize = 97; // P-384, uncompressed
 
 } // namespace
 
@@ -54,18 +51,16 @@ Result<SecureBuffer> unwrapMaster(const Recipient &r, const VaultId &id, crypto:
 
 std::optional<PivBody> parsePiv(const Recipient &r)
 {
-    if (r.type != kTypePivP256 && r.type != kTypePivP384)
+    if (r.type != kTypePivP384)
         return std::nullopt;
     Reader in(prefixOf(r));
     PivBody b;
     b.slot = in.u8();
     b.alg = in.u8();
-    const size_t points = pointSize(b.alg);
-    b.cardPoint = in.bytes(points);
-    b.ephemeralPoint = in.bytes(points);
+    b.cardPoint = in.bytes(kPointSize);
+    b.ephemeralPoint = in.bytes(kPointSize);
     b.label = in.bytes(in.u8());
-    const uint8_t wantAlg = r.type == kTypePivP256 ? kAlgP256 : kAlgP384;
-    if (!in.atEnd() || b.alg != wantAlg || b.slot < kFirstRetiredSlot || b.slot > kLastRetiredSlot
+    if (!in.atEnd() || b.alg != kAlgP384 || b.slot < kFirstRetiredSlot || b.slot > kLastRetiredSlot
         || b.cardPoint[0] != 0x04 || b.ephemeralPoint[0] != 0x04 || b.label.size() > kMaxLabel)
         return std::nullopt;
     return b;
@@ -145,6 +140,7 @@ Result<void> checkRecipient(const Recipient &r)
         return fail(Errc::Malformed);
     switch (r.type) {
     case kTypePivP256:
+        return fail(Errc::Unsupported); // retired: P-256
     case kTypePivP384:
         return parsePiv(r) ? Result<void>{} : fail(Errc::Malformed);
     case kTypeTpm:
