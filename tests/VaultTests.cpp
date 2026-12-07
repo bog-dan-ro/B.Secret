@@ -349,3 +349,30 @@ TEST_CASE("Vault file: lock, atomic write, read back, modes")
     CHECK(lockVault(dir)); // released with the Fd
     std::filesystem::remove_all(tmpl);
 }
+
+TEST_CASE("lockVault creates missing parents 0700 (a fresh account has no ~/.local/share)")
+{
+    char tmpl[] = "/tmp/bsecret-parents-XXXXXX";
+    REQUIRE(mkdtemp(tmpl));
+    const std::string root = tmpl;
+    const std::string dir = root + "/data/deeper/bsecret";
+    {
+        auto lock = lockVault(dir);
+        REQUIRE(lock);
+        for (const std::string &d : { root + "/data", root + "/data/deeper", dir }) {
+            struct stat st;
+            REQUIRE(stat(d.c_str(), &st) == 0);
+            CHECK((st.st_mode & 07777) == 0700);
+        }
+    }
+    // An existing directory keeps its mode.
+    REQUIRE(chmod((root + "/data").c_str(), 0755) == 0);
+    {
+        auto lock = lockVault(dir);
+        REQUIRE(lock);
+        struct stat st;
+        REQUIRE(stat((root + "/data").c_str(), &st) == 0);
+        CHECK((st.st_mode & 07777) == 0755);
+    }
+    std::filesystem::remove_all(root);
+}

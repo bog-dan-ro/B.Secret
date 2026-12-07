@@ -14,6 +14,12 @@ namespace bsecret::vault {
 
 Result<Fd> lockVault(const std::string &dir)
 {
+    // Every missing component 0700, as the XDG base directory spec asks of a missing $XDG_DATA_HOME: a
+    // fresh account may not have ~/.local/share yet. Existing directories keep their mode.
+    for (size_t slash = dir.find('/', 1); slash != std::string::npos; slash = dir.find('/', slash + 1)) {
+        if (mkdir(dir.substr(0, slash).c_str(), 0700) != 0 && errno != EEXIST)
+            return fail(Errc::System, errno);
+    }
     if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
         return fail(Errc::System, errno);
     Fd fd(open((dir + "/vault.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));

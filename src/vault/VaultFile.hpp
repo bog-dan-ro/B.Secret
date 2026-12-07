@@ -10,7 +10,7 @@
 
 namespace bsecret::vault {
 
-// Creates dir (0700) if missing and takes an exclusive flock on dir/vault.lock, held while the
+// Creates dir and any missing parent (0700) and takes an exclusive flock on dir/vault.lock, held while the
 // returned Fd lives. Errc::Busy if another process (a second core of the same user) holds it.
 Result<Fd> lockVault(const std::string &dir);
 // dir/vault, refused above the largest file the format allows. Errc::NotFound if there is none.
