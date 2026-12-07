@@ -76,7 +76,13 @@ find, read or use it. `bsecret --help` lists every command.
 | `src/cli` | `bsecret`, the command-line client | base, proto; **no crypto** (tested) |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs) and every protocol decoder (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto]`) | host only |
 
+## For B.QS
+
+`find_package(BSecret CONFIG)` gives `BSecret::Prompt` (the prompt channel's codec, headers under
+`bsecret/proto/`) and `BSecret_CORE`, the `bsecret-core` to start with the prompt channel as fd 3.
+From an installed package, or straight from a build tree with `-DBSecret_DIR=<B.Secret build dir>`.
+
 ## License
 
-GPL-3.0-or-later (`LICENSE`). Libraries that other projects link (the B.QS prompt protocol, a
-client library) will be LGPL-3.0-or-later; there are none yet.
+GPL-3.0-or-later (`LICENSE`), except `BSecret::Prompt` — `src/base/{Bytes,Error}` and
+`src/proto/{Wire,Prompt}` — which other programs link: LGPL-3.0-or-later (`COPYING.LESSER`).

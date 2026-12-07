@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // What the three protocols share (docs/protocols.md): one message per SOCK_SEQPACKET packet of at most
 // kMaxMessage bytes, an 8-byte little-endian header, replies that start with a status, and the vault
 // index's field encodings. Decoders take the whole packet, return views into it and refuse anything

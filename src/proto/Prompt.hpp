@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The prompt channel, bsecret-core <-> B.QS over the socketpair B.QS hands the core as fd 3
 // (docs/protocols.md §3, decision 6). The core asks; B.QS draws the prompt and answers. PINs and
 // consent answers travel only here, never through the broker.

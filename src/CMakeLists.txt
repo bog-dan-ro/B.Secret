@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # One static library per directory; executables link only what they are allowed to.
+include(GNUInstallDirs)
 
 # libc only
 add_library(bsecret_base STATIC
@@ -66,7 +67,7 @@ if(BSECRET_HAVE_TPM)
 endif()
 
 # The two programs B.QS's bsecret-core runs, side by side: the core finds bsecretd in its own directory.
-include(GNUInstallDirs)
+
 add_executable(bsecret-core core/main.cpp)
 target_link_libraries(bsecret-core PRIVATE bsecret_core)
 if(BSECRET_HAVE_TPM)
@@ -85,3 +86,32 @@ add_executable(bsecret cli/Client.cpp cli/Client.hpp cli/main.cpp)
 target_link_libraries(bsecret PRIVATE bsecret_proto)
 set_target_properties(bsecret PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 install(TARGETS bsecret RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# BSecret::Prompt, installed for B.QS (decision 6): the prompt channel's codec and the little of base it
+# needs, LGPL-3.0-or-later (R2). Usable from this build tree too (BSecret_DIR=<build>).
+add_library(bsecret_prompt STATIC
+    base/Bytes.cpp base/Bytes.hpp
+    base/Error.cpp base/Error.hpp
+    proto/Prompt.cpp proto/Prompt.hpp
+    proto/Wire.cpp proto/Wire.hpp)
+target_include_directories(bsecret_prompt PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+                                                 $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bsecret>)
+target_compile_features(bsecret_prompt PUBLIC cxx_std_23)
+set_target_properties(bsecret_prompt PROPERTIES EXPORT_NAME Prompt)
+install(TARGETS bsecret_prompt EXPORT BSecretTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES base/Bytes.hpp base/Error.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/base)
+install(FILES proto/Prompt.hpp proto/Wire.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/proto)
+install(EXPORT BSecretTargets NAMESPACE BSecret:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret)
+export(EXPORT BSecretTargets NAMESPACE BSecret:: FILE ${PROJECT_BINARY_DIR}/BSecretTargets.cmake)
+# BSecret_CORE: the bsecret-core B.QS starts, relative to wherever the package is found: the installed
+# one, or the one built here for the build tree's config.
+include(CMakePackageConfigHelpers)
+set(BSECRET_CORE_PATH ${CMAKE_INSTALL_LIBEXECDIR}/bsecret/bsecret-core)
+configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/BSecretConfig.cmake.in
+                              ${PROJECT_BINARY_DIR}/install/BSecretConfig.cmake
+                              INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret PATH_VARS BSECRET_CORE_PATH)
+install(FILES ${PROJECT_BINARY_DIR}/install/BSecretConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret)
+set(BSECRET_CORE_PATH libexec/bsecret-core)
+configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/BSecretConfig.cmake.in ${PROJECT_BINARY_DIR}/BSecretConfig.cmake
+                              INSTALL_DESTINATION ${PROJECT_BINARY_DIR} INSTALL_PREFIX ${PROJECT_BINARY_DIR}
+                              PATH_VARS BSECRET_CORE_PATH)
