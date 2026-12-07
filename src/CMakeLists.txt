@@ -103,15 +103,18 @@ install(FILES base/Bytes.hpp base/Error.hpp DESTINATION ${CMAKE_INSTALL_INCLUDED
 install(FILES proto/Prompt.hpp proto/Wire.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/proto)
 install(EXPORT BSecretTargets NAMESPACE BSecret:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret)
 export(EXPORT BSecretTargets NAMESPACE BSecret:: FILE ${PROJECT_BINARY_DIR}/BSecretTargets.cmake)
-# BSecret_CORE: the bsecret-core B.QS starts, relative to wherever the package is found: the installed
-# one, or the one built here for the build tree's config.
+# BSecret_CORE: the bsecret-core B.QS starts, and BSecret_CLI, the bsecret client (for its tests),
+# relative to wherever the package is found: installed, or built here for the build tree's config.
 include(CMakePackageConfigHelpers)
 set(BSECRET_CORE_PATH ${CMAKE_INSTALL_LIBEXECDIR}/bsecret/bsecret-core)
+set(BSECRET_CLI_PATH ${CMAKE_INSTALL_BINDIR}/bsecret)
 configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/BSecretConfig.cmake.in
                               ${PROJECT_BINARY_DIR}/install/BSecretConfig.cmake
-                              INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret PATH_VARS BSECRET_CORE_PATH)
+                              INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret
+                              PATH_VARS BSECRET_CORE_PATH BSECRET_CLI_PATH)
 install(FILES ${PROJECT_BINARY_DIR}/install/BSecretConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BSecret)
 set(BSECRET_CORE_PATH libexec/bsecret-core)
+set(BSECRET_CLI_PATH bin/bsecret)
 configure_package_config_file(${PROJECT_SOURCE_DIR}/cmake/BSecretConfig.cmake.in ${PROJECT_BINARY_DIR}/BSecretConfig.cmake
                               INSTALL_DESTINATION ${PROJECT_BINARY_DIR} INSTALL_PREFIX ${PROJECT_BINARY_DIR}
-                              PATH_VARS BSECRET_CORE_PATH)
+                              PATH_VARS BSECRET_CORE_PATH BSECRET_CLI_PATH)

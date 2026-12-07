@@ -79,7 +79,8 @@ find, read or use it. `bsecret --help` lists every command.
 ## For B.QS
 
 `find_package(BSecret CONFIG)` gives `BSecret::Prompt` (the prompt channel's codec, headers under
-`bsecret/proto/`) and `BSecret_CORE`, the `bsecret-core` to start with the prompt channel as fd 3.
+`bsecret/proto/`), `BSecret_CORE`, the `bsecret-core` to start with the prompt channel as fd 3, and
+`BSecret_CLI`, the `bsecret` client.
 From an installed package, or straight from a build tree with `-DBSecret_DIR=<B.Secret build dir>`.
 
 ## License
