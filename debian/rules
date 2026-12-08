@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+include /usr/share/dpkg/architecture.mk
+
+# cmake/BSecretHardening.cmake sets the stronger flags itself (GCC: -fhardened,
+# i.e. _FORTIFY_SOURCE=3, stack protector and clash protection, and CET on
+# x86). dpkg's _FORTIFY_SOURCE=2 and -fstack-protector-strong would take
+# precedence over -fhardened's and make GCC warn (-Whardened), so leave those
+# to the project and keep dpkg's link-side hardening.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all,-fortify,-stackprotector,-stackclash,-branch
+
+ifeq ($(DEB_HOST_ARCH),sparc64)
+TPM = OFF
+else
+TPM = ON
+endif
+
+%:
+	dh $@ --buildsystem=cmake+ninja
+
+override_dh_auto_configure:
+	dh_auto_configure -- \
+		-DBSECRET_BUILD_TESTS=$(if $(filter nocheck,$(DEB_BUILD_OPTIONS)),OFF,ON) \
+		-DBSECRET_WITH_TPM=$(TPM)

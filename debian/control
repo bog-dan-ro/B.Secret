@@ -1,0 +1,49 @@
+Source: bsecret
+Section: utils
+Priority: optional
+Maintainer: BogDan Vatra <bogdan@kde.org>
+# libtss2-dev: the TPM custody, built wherever tpm2-tss exists. sparc64 has no
+# TPM (and the Sun Blade no chip), so there it is left out.
+Build-Depends: debhelper-compat (= 13),
+               cmake (>= 3.31),
+               ninja-build,
+               pkgconf,
+               libsodium-dev (>= 1.0.18),
+               libssl-dev (>= 3),
+               libpcsclite-dev,
+               libsystemd-dev (>= 253),
+               libsafecpp-dev (>= 1.0),
+               libtss2-dev [!sparc64],
+               doctest-dev <!nocheck>,
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://bog-dan.go.ro/
+
+Package: bsecret
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: pcscd
+Enhances: bqs
+Description: hardened secret manager for the B.QS desktop
+ B.Secret keeps passwords and keys for the B.QS desktop. Each secret belongs
+ to the program that stored it, identified by the kernel rather than by what
+ the program says, and another program gets it only after the user agrees in
+ a prompt that B.QS draws itself. The vault is unlocked with a PIV smart
+ card, a TPM 2.0 chip (not on sparc64), a passphrase or a recovery key.
+ .
+ It serves its own command-line client, bsecret, and the freedesktop Secret
+ Service API on B.QS's session bus, so libsecret applications work
+ unchanged. B.QS starts it; on its own it does nothing.
+
+Package: bsecret-dev
+Architecture: linux-any
+Multi-Arch: same
+Section: libdevel
+Depends: ${misc:Depends}
+Suggests: bsecret
+Description: hardened secret manager for the B.QS desktop - compositor side
+ The CMake package BSecret for a compositor that draws B.Secret's prompts:
+ the static library BSecret::Prompt (LGPL-3.0+), the codec of the channel on
+ which bsecret-core asks for them, with its headers, and the paths of the
+ installed bsecret-core, bsecret client and session bus configuration.
+ B.QS builds against it.

@@ -1,0 +1,8 @@
+bsecret (0.1.0-1) unstable; urgency=medium
+
+  * Initial release: bsecret-core (the vault, unlocked by a PIV card, a
+    TPM, a passphrase or a recovery key), the bsecretd broker with the
+    native socket and the Secret Service API on B.QS's session bus, the
+    bsecret client, and BSecret::Prompt for B.QS.
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 08 Dec 2026 10:40:00 +0200
