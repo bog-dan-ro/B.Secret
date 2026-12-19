@@ -3,7 +3,8 @@
 // v1 kind the codec parses (plus an unknown non-critical one; the TPM one is shaped like a sealed
 // object's TSS blobs, without a TPM) and three secrets, written with the
 // fuzzer's fixed master; and an index plaintext. Into PROTO_DIR: one message of each kind for
-// bsecret-fuzz-proto.
+// bsecret-fuzz-proto. Into PIV_DIR, if given: the card responses of TRANSCRIPT (a recorded session,
+// tests/apdu/), each as u16 big-endian length || bytes, for bsecret-fuzz-piv.
 #include "custody/Passphrase.hpp"
 #include "custody/Recovery.hpp"
 #include "proto/CoreChannel.hpp"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <string>
 
 using namespace bsecret;
@@ -94,16 +96,35 @@ bool protoSeeds(const std::string &dir)
     return ok;
 }
 
+// The "< hex" lines of a transcript, framed as FuzzPiv.cpp reads them.
+bool pivSeed(const std::string &dir, const std::string &transcript)
+{
+    std::ifstream in(transcript);
+    Bytes out;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.starts_with("< "))
+            continue;
+        const std::string hex = line.substr(2);
+        out.push_back(static_cast<uint8_t>(hex.size() / 2 >> 8));
+        out.push_back(static_cast<uint8_t>(hex.size() / 2));
+        for (size_t i = 0; i + 1 < hex.size(); i += 2)
+            out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+    }
+    return !out.empty() && save(dir + "/roundtrip", out);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR\n", argv[0]);
+    if (argc != 3 && argc != 5) {
+        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR [PIV_DIR TRANSCRIPT]\n", argv[0]);
         return 2;
     }
     const std::string dir = argv[1];
     if (!protoSeeds(argv[2]))
+        return 1;
+    if (argc == 5 && !pivSeed(argv[3], argv[4]))
         return 1;
     auto master = secureArena().allocate(kMasterSize);
     auto kek = secureArena().allocate(crypto::kKeySize);
