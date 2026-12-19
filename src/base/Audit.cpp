@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <syslog.h>
 
 namespace bsecret::audit {
@@ -27,8 +28,10 @@ void open(const char *ident)
     g_ident = ident;
     const char *mode = std::getenv("BSECRET_AUDIT");
     g_stderr = mode && std::strcmp(mode, "stderr") == 0;
-    if (!g_stderr)
+    if (!g_stderr) {
+        tzset(); // syslog() stamps lines in local time: read /etc/localtime now, not under Landlock
         openlog(ident, LOG_NDELAY | LOG_PID, LOG_AUTHPRIV);
+    }
 }
 
 void event(std::string_view name, std::initializer_list<Field> fields)
