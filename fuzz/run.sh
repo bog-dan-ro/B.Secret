@@ -10,12 +10,13 @@ seconds=${2:-300}
 target=${3:-vault}
 case $target in
 vault) corpus=$build/fuzz/corpus; maxlen=4096 ;;
-proto) corpus=$build/fuzz/proto-corpus; maxlen=73744 ;; # kMaxCoreMessage + 16: every size bound in reach
+proto) corpus=$build/fuzz/proto-corpus; maxlen=81936 ;; # kMaxCoreMessage + 16: every size bound in reach
 piv) corpus=$build/fuzz/piv-corpus; maxlen=8192 ;; # a few sessions of answers up to 258 bytes each
-*) echo "unknown target $target (vault, proto or piv)" >&2; exit 2 ;;
+pinentry) corpus=$build/fuzz/pinentry-corpus; maxlen=16384 ;; # a conversation, lines over the 1000-byte limit
+*) echo "unknown target $target (vault, proto, piv or pinentry)" >&2; exit 2 ;;
 esac
-mkdir -p "$build/fuzz/corpus" "$build/fuzz/proto-corpus" "$build/fuzz/piv-corpus"
+mkdir -p "$build/fuzz/corpus" "$build/fuzz/proto-corpus" "$build/fuzz/piv-corpus" "$build/fuzz/pinentry-corpus"
 "$build/fuzz/bsecret-fuzz-seeds" "$build/fuzz/corpus" "$build/fuzz/proto-corpus" "$build/fuzz/piv-corpus" \
-    "$source/tests/apdu/slot83-p384-roundtrip.txt"
+    "$source/tests/apdu/slot83-p384-roundtrip.txt" "$build/fuzz/pinentry-corpus"
 exec "$build/fuzz/bsecret-fuzz-$target" -max_total_time="$seconds" -max_len="$maxlen" -print_final_stats=1 \
     -artifact_prefix="$build/fuzz/$target-" "$corpus"

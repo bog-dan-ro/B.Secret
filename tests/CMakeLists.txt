@@ -54,6 +54,19 @@ target_compile_definitions(bsecret-test-secretservice PRIVATE BSECRET_TEST_CORE=
     BSECRET_TEST_DBUS_MONITOR="${BSECRET_DBUS_MONITOR}")
 add_dependencies(bsecret-test-secretservice bsecret-core bsecretd)
 
+# bsecret-askpass and pinentry-bsecret against the real service; ssh-keygen as a real requester.
+find_program(BSECRET_SSH_KEYGEN ssh-keygen)
+bsecret_test(bsecret-test-ask AskTests.cpp)
+target_link_libraries(bsecret-test-ask PRIVATE bsecret_custody bsecret_proto)
+target_compile_definitions(bsecret-test-ask PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>"
+    BSECRET_TEST_ASKPASS="$<TARGET_FILE:bsecret-askpass>" BSECRET_TEST_PINENTRY="$<TARGET_FILE:pinentry-bsecret>"
+    BSECRET_TEST_SSH_KEYGEN="${BSECRET_SSH_KEYGEN}")
+add_dependencies(bsecret-test-ask bsecret-core bsecretd bsecret-askpass pinentry-bsecret)
+
+# pinentry-bsecret's Assuan session against a fake asker.
+bsecret_test(bsecret-test-pinentry PinentryTests.cpp)
+target_link_libraries(bsecret-test-pinentry PRIVATE bsecret_pinentry)
+
 bsecret_test(bsecret-test-crypto CryptoTests.cpp)
 target_link_libraries(bsecret-test-crypto PRIVATE bsecret_crypto)
 
@@ -88,6 +101,10 @@ endif()
 add_test(NAME bsecretd-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecretd>
          libsodium libcrypto libssl libpcsclite libtss2)
 add_test(NAME bsecret-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret>
+         libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
+add_test(NAME bsecret-askpass-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-askpass>
+         libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
+add_test(NAME pinentry-bsecret-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:pinentry-bsecret>
          libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
 add_test(NAME bsecret-core-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-core>
          libsystemd libQt)

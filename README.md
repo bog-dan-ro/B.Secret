@@ -76,7 +76,7 @@ find, read or use it. `bsecret --help` lists every command.
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
 | `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`, then confines itself: [docs/hardening.md](docs/hardening.md)) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
 | `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event); the Secret Service shim on B.QS's bus (sd-bus) | base, proto, identity, libsystemd; **no crypto** (tested) |
-| `src/cli` | `bsecret`, the command-line client | base, proto; **no crypto** (tested) |
+| `src/cli` | `bsecret`, the command-line client; `bsecret-askpass` and `pinentry-bsecret`, which put other programs' questions on B.Secret's prompt path ([docs/askpass-pinentry.md](docs/askpass-pinentry.md)) | base, proto; **no crypto** (tested) |
 | `data/dbus` | the config of the session bus B.QS starts: `org.freedesktop.secrets` kept for B.Secret, no monitoring | — |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs), every protocol decoder, the card's answers (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto\|piv]`) | host only |
 

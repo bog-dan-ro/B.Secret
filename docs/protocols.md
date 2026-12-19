@@ -12,7 +12,7 @@ client ──native socket──► bsecretd ──socketpair (bsecretd fd 3)─
 
 - AF_UNIX **`SOCK_SEQPACKET`**: one message per packet. A packet larger than the channel's limit, or
   received with `MSG_TRUNC`, closes the connection.
-- Limit **64 KiB per message** (`kMaxMessage`); a broker→core `Forward` may add 8 KiB for the peer.
+- Limit **64 KiB per message** (`kMaxMessage`); a broker→core `Forward` may add 16 KiB for the peer.
 - All integers **little-endian**, as in the vault.
 - Header, 8 bytes: `type u16 | flags u16 | id u32`. `flags` must be 0. The requester chooses `id`; the
   reply echoes it. A reply's type is the request's type `| 0x8000`.
@@ -46,6 +46,7 @@ caller's own entries only.
 | 10 Item | `id` | one item, encoded as in `Search` |
 | 11 Update | `id`, `mask u8` (1 label, 2 attributes, 4 value; at least one, no other bit), then only the fields the mask names, in this order: label `str16`, `attributes`, content type `str8` + value `blob32` (≤ 60 KiB) | — |
 | 12 Unlock | — | — |
+| 13 Ask | kind `u8` (1 secret, 2 new secret, 3 visible text, 4 confirm, 5 message), title `str8`, description `str16` (≤ 4096), prompt `str8`, ok label `str8`, cancel label `str8`, reported `str8` | `u8` 1 = yes / ok, 0 = cancelled or no; answer `u8` length (0…255) ‖ bytes (empty with a 0, and for confirm and message) |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -66,18 +67,29 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   Service shim ([secret-service.md](secret-service.md)).
 - A request that needs the master while the vault is locked waits for the unlock prompt; a cancelled
   prompt answers `Policy`. `Unlock` does only that. `Lock` wipes the master.
+- `Ask` is another program's question, sent by `bsecret-askpass` or `pinentry-bsecret`
+  ([askpass-pinentry.md](askpass-pinentry.md)): B.QS draws it with the program that started the caller (and
+  who started that one) above the text, and the answer goes back; nothing is stored. It needs no vault and
+  no unlock. All its text is the program's, untrusted; `reported` is what the requester says about its own
+  client (gpg-agent's `owner`), shown as such.
 
 ## 2. Broker ↔ core — the socketpair on `bsecretd`'s fd 3
 
 | Type | Direction | Header `id` | Body |
 |---|---|---|---|
-| `0x0100` Forward | broker → core | connection number | owner (`u8` length 1…255 ‖ bytes), exe `str16` (1…4096 bytes), pid `u32`, uid `u32`, cgroup id `u64`, then the client's message verbatim (the rest of the packet, 1 byte … 64 KiB) |
+| `0x0100` Forward | broker → core | connection number | owner (`u8` length 1…255 ‖ bytes), exe `str16` (1…4096 bytes), pid `u32`, uid `u32`, cgroup id `u64`, parent: exe `str16` (0…4096) + name `str8` (0…64), grandparent: the same, then the client's message verbatim (the rest of the packet, 1 byte … 64 KiB) |
 | `0x0101` Back | core → broker | connection number | the native reply verbatim (the rest of the packet) |
 
 The core decodes the forwarded client message again with the same codec and re-checks what it can:
 the uid is its own, the owner is `exe:` ‖ exe, the operation touches only that owner's entries. It
 cannot re-check the identity itself (a pidfd passed along proves nothing: a compromised broker could
 pass any same-uid process's). pid is for logs only.
+
+The parent and grandparent are found when the client connects (`identity::parentOf`): the parent's pidfd
+is opened by the client's ppid and kept only if the client's ppid is unchanged afterwards, so it cannot name
+a recycled pid; the same one level up. An empty exe means not identifiable — no parent but pid 1, or a
+non-dumpable process, whose exe no other process of the user may read (`ssh-agent`, `gpg-agent`); the name
+is the process's comm, which it chooses itself. Only `Ask` uses them.
 
 ## 3. Prompt channel — the socketpair on `bsecret-core`'s fd 3, from B.QS
 
@@ -91,6 +103,8 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | `0x0203` ConfirmEnrol | exe `str16`, `u8` count (1…16) × (custody `u16`, label `str8`) | `u8` as Consent: 0 no, else yes |
 | `0x0204` NewSecret | custody `u16` (3 TPM → a PIN, 4 → a passphrase) | as Unlock: cancelled, or the secret (1…64 bytes). B.QS asks for it twice and sends it once |
 | `0x0205` ShowSecret | custody `u16`, text `str8` (the recovery key) | `u8` as Consent: 0 = not written down (enrolment stops), else written down |
+| `0x0206` Ask | asking helper's exe `str16`, requester exe `str16` (empty: not identifiable), requester name `str8`, starter exe `str16`, starter name `str8`, reported `str8`, kind `u8`, title `str8`, description `str16` (≤ 4096), prompt `str8`, ok `str8`, cancel `str8` | as Unlock, with 0…255 bytes: cancelled / no, or 1 followed by the answer (`u8` length ‖ bytes; empty for confirm and message). A new secret is asked twice and sent once |
 
-B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the
+B.QS draws `Ask` apart from B.Secret's own prompts: the requester and its starter above the program's
+text, and never the session's mark (handoff 05, A8). B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the
 packets of this channel into its SecureArena, so the PIN never lands in ordinary memory.

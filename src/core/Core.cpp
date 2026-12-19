@@ -213,6 +213,8 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
 {
     if (std::holds_alternative<proto::StatusRequest>(request))
         return status(h);
+    if (const auto *a = std::get_if<proto::AskRequest>(&request))
+        return ask(peer, h, *a);
     if (std::holds_alternative<proto::LockRequest>(request)) {
         lock();
         return proto::encodeReply(m_reply.span(), proto::Op::Lock, h.id, proto::EmptyReply{});
@@ -450,6 +452,61 @@ Result<ByteView> Core::derive(const proto::Peer &peer, const proto::Header &h, c
         return std::unexpected(key.error());
     crypto::hkdf(key->span(), value->span(), {}, r.info);
     return proto::encodeReply(m_reply.span(), proto::Op::Derive, h.id, proto::DeriveReply{ key->span() });
+}
+
+namespace {
+
+const char *askKindName(proto::AskKind kind)
+{
+    switch (kind) {
+    case proto::AskKind::Secret:
+        return "secret";
+    case proto::AskKind::NewSecret:
+        return "new-secret";
+    case proto::AskKind::Text:
+        return "text";
+    case proto::AskKind::Confirm:
+        return "confirm";
+    case proto::AskKind::Message:
+        return "message";
+    }
+    return "?";
+}
+
+} // namespace
+
+// Another program's question (askpass, pinentry): B.QS shows it with the requester the broker found above
+// the program's text; the answer goes back and nothing is kept. Needs no vault: it works before
+// enrolment and while locked. The audit line names the programs, never the text or the answer's bytes.
+Result<ByteView> Core::ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r)
+{
+    const proto::AskPrompt prompt{
+        peer.exe,   peer.parent.exe, peer.parent.name, peer.grandparent.exe, peer.grandparent.name,
+        r.reported, r.kind,          r.title,          r.description,        r.prompt,
+        r.ok,       r.cancel
+    };
+    auto answer = m_prompter->ask(prompt);
+    Result<ByteView> reply = fail(Errc::Policy);
+    if (!answer) {
+        reply = std::unexpected(answer.error());
+    } else {
+        const auto &a = std::get<proto::UnlockAnswer>(*answer);
+        const bool takesInput = r.kind == proto::AskKind::Secret || r.kind == proto::AskKind::NewSecret
+                || r.kind == proto::AskKind::Text;
+        if (!a.cancelled && !takesInput && !a.pin.empty())
+            reply = fail(Errc::Malformed); // B.QS answered a confirmation with bytes
+        else
+            reply = proto::encodeReply(m_reply.span(), proto::Op::Ask, h.id,
+                                       proto::AskReply{ !a.cancelled, a.cancelled ? ByteView{} : a.pin });
+        m_prompter->wipe();
+        audit::event("ask",
+                     { { "exe", peer.exe },
+                       { "requester", peer.parent.exe.empty() ? "-" : peer.parent.exe },
+                       { "starter", peer.grandparent.exe.empty() ? "-" : peer.grandparent.exe },
+                       { "kind", askKindName(r.kind) },
+                       { "answer", a.cancelled ? "no" : "yes" } });
+    }
+    return reply;
 }
 
 // E1: only when there is no vault yet.

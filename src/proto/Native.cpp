@@ -21,6 +21,19 @@ void id(SpanWriter &out, const SecretId &id)
 void body(SpanWriter &, const StatusRequest &) { }
 void body(SpanWriter &, const LockRequest &) { }
 void body(SpanWriter &, const UnlockRequest &) { }
+void body(SpanWriter &out, const AskRequest &r)
+{
+    if (static_cast<uint8_t>(r.kind) < 1 || static_cast<uint8_t>(r.kind) > kLastAskKind
+        || r.description.size() > kMaxAskText)
+        return out.fail();
+    out.u8(static_cast<uint8_t>(r.kind));
+    wire::str8(out, r.title);
+    wire::str16(out, r.description);
+    wire::str8(out, r.prompt);
+    wire::str8(out, r.ok);
+    wire::str8(out, r.cancel);
+    wire::str8(out, r.reported);
+}
 void body(SpanWriter &out, const ItemRequest &r)
 {
     id(out, r.id);
@@ -104,6 +117,20 @@ Result<Request> readRequest(Op op, Reader &in)
         return LockRequest{};
     case Op::Unlock:
         return UnlockRequest{};
+    case Op::Ask: {
+        AskRequest r;
+        const uint8_t kind = in.u8();
+        r.kind = static_cast<AskKind>(kind);
+        r.title = wire::str8(in);
+        r.description = wire::str16(in);
+        r.prompt = wire::str8(in);
+        r.ok = wire::str8(in);
+        r.cancel = wire::str8(in);
+        r.reported = wire::str8(in);
+        if (kind < 1 || kind > kLastAskKind || r.description.size() > kMaxAskText)
+            in.fail();
+        return r;
+    }
     case Op::Item:
         return ItemRequest{ wire::secretId(in) };
     case Op::Update: {
@@ -226,6 +253,8 @@ bool answers(Op op, const ReplyBody &body)
         return std::holds_alternative<DeriveReply>(body);
     case Op::Item:
         return std::holds_alternative<ItemReply>(body);
+    case Op::Ask:
+        return std::holds_alternative<AskReply>(body);
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
@@ -265,6 +294,14 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                        },
                        [&](const EmptyReply &) {},
                        [&](const ItemReply &r) { itemInfo(out, r.item); },
+                       [&](const AskReply &r) {
+                           // The value may be a secret: written as bytes, never through a string.
+                           if ((!r.yes && !r.value.empty()) || r.value.size() > kMaxAskAnswer)
+                               return out.fail();
+                           out.u8(r.yes ? 1 : 0);
+                           out.u8(static_cast<uint8_t>(r.value.size()));
+                           out.bytes(r.value);
+                       },
                },
                body);
 }
@@ -312,6 +349,13 @@ ReplyBody readReplyBody(Op op, Reader &in)
     }
     case Op::Item:
         return ItemReply{ itemInfo(in) };
+    case Op::Ask: {
+        const uint8_t yes = in.u8();
+        const ByteView value = in.bytes(in.u8());
+        if (yes > 1 || (yes == 0 && !value.empty()))
+            in.fail();
+        return AskReply{ yes == 1, value };
+    }
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
@@ -325,13 +369,13 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Unlock);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Ask);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Unlock));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Ask));
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Lock) - 1, Request>, LockRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Enrol) - 1, Request>, EnrolRequest>);

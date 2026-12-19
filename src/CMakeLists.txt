@@ -88,10 +88,22 @@ set_target_properties(bsecret-core bsecretd PROPERTIES RUNTIME_OUTPUT_DIRECTORY 
 install(TARGETS bsecret-core bsecretd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/bsecret)
 
 # bsecret: the command-line client; base and proto only.
-add_executable(bsecret cli/Client.cpp cli/Client.hpp cli/main.cpp)
-target_link_libraries(bsecret PRIVATE bsecret_proto)
-set_target_properties(bsecret PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-install(TARGETS bsecret RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+add_library(bsecret_client STATIC cli/Client.cpp cli/Client.hpp)
+target_link_libraries(bsecret_client PUBLIC bsecret_proto)
+add_executable(bsecret cli/main.cpp)
+target_link_libraries(bsecret PRIVATE bsecret_client)
+
+# The askpass and the pinentry of a B.QS session (handoff 05, A): clients like bsecret; nothing stored.
+add_library(bsecret_pinentry STATIC cli/Pinentry.cpp cli/Pinentry.hpp)
+target_link_libraries(bsecret_pinentry PUBLIC bsecret_proto)
+target_compile_definitions(bsecret_pinentry PRIVATE BSECRET_VERSION="${PROJECT_VERSION}")
+add_executable(bsecret-askpass cli/askpass_main.cpp)
+target_link_libraries(bsecret-askpass PRIVATE bsecret_client)
+add_executable(pinentry-bsecret cli/pinentry_main.cpp)
+target_link_libraries(pinentry-bsecret PRIVATE bsecret_client bsecret_pinentry)
+
+set_target_properties(bsecret bsecret-askpass pinentry-bsecret PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+install(TARGETS bsecret bsecret-askpass pinentry-bsecret RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # BSecret::Prompt, installed for B.QS (decision 6): the prompt channel's codec and the little of base it
 # needs, LGPL-3.0-or-later (R2). Usable from this build tree too (BSecret_DIR=<build>).

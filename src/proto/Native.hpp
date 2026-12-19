@@ -37,6 +37,7 @@ enum class Op : uint16_t {
     Item = 10,
     Update = 11,
     Unlock = 12,
+    Ask = 13,
 };
 
 // Requests.
@@ -113,8 +114,21 @@ struct UpdateRequest
 struct UnlockRequest
 {
 };
-using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
-                             DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest>;
+// A question of the program that started the caller (askpass, pinentry), drawn by B.QS with the
+// requester's identity above it; nothing is stored. All text is the program's own, untrusted.
+struct AskRequest
+{
+    AskKind kind = AskKind::Secret;
+    std::string_view title; // u8 length
+    std::string_view description; // u16 length, <= kMaxAskText
+    std::string_view prompt; // u8 length
+    std::string_view ok; // u8 length: the yes button's label (empty: B.QS's own)
+    std::string_view cancel; // u8 length
+    std::string_view reported; // u8 length: what the requester says about its own client (gpg-agent's owner)
+};
+using Request =
+        std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest, DeriveRequest,
+                     LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest, AskRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -168,8 +182,13 @@ struct ItemReply
 {
     ItemInfo item;
 };
-using ReplyBody =
-        std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply, ItemReply>;
+struct AskReply
+{
+    bool yes = false; // ok / yes; false: cancelled or no
+    ByteView value; // u8 length, <= kMaxAskAnswer: the answer to a Secret, NewSecret or Text; empty otherwise
+};
+using ReplyBody = std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply,
+                               ItemReply, AskReply>;
 
 // An error reply: header || status, nothing else.
 Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);

@@ -46,6 +46,10 @@ struct Seen
     bool locked = false;
     std::vector<uint16_t> items; // ConfirmEnrol: the custodies proposed
     std::string text; // ShowSecret: what B.QS was asked to show
+    // Ask: the requester and its starter as the broker found them, and the program's own text.
+    std::string requester, requesterName, starter, starterName, reported;
+    AskKind kind = AskKind::Secret;
+    std::string title, description, prompt, ok, cancel;
 };
 struct Scripted
 {
@@ -139,9 +143,22 @@ private:
                                 s.items.push_back(i.custody);
                         } else if constexpr (std::is_same_v<T, NewSecretPrompt>) {
                             s.custody = p.custody;
-                        } else {
+                        } else if constexpr (std::is_same_v<T, ShowSecretPrompt>) {
                             s.custody = p.custody;
                             s.text = p.text;
+                        } else {
+                            s.exe = p.exe;
+                            s.requester = p.requester;
+                            s.requesterName = p.requesterName;
+                            s.starter = p.starter;
+                            s.starterName = p.starterName;
+                            s.reported = p.reported;
+                            s.kind = p.kind;
+                            s.title = p.title;
+                            s.description = p.description;
+                            s.prompt = p.prompt;
+                            s.ok = p.ok;
+                            s.cancel = p.cancel;
                         }
                     },
                     prompt->prompt);

@@ -24,6 +24,7 @@ struct Who
 {
     std::string owner, exe;
     uint32_t uid = geteuid();
+    Ancestor parent{}, grandparent{}; // as the broker found them (views into static strings)
 };
 const Who kA{ "exe:/usr/bin/a", "/usr/bin/a" };
 const Who kB{ "exe:/usr/bin/b", "/usr/bin/b" };
@@ -56,7 +57,8 @@ struct Rig
         auto message = encodeRequest(req, 1, request);
         REQUIRE(message);
         const Bytes owner = bytesOf(who.owner);
-        auto forward = encodeForward(fwd, { 9, { owner, who.exe, 1234, who.uid, 0 }, *message });
+        auto forward =
+                encodeForward(fwd, { 9, { owner, who.exe, 1234, who.uid, 0, who.parent, who.grandparent }, *message });
         REQUIRE(forward);
         auto back = core->handleForward(*forward);
         REQUIRE(back);
@@ -303,6 +305,60 @@ TEST_CASE("Item and Update: the caller's own entry only; Update keeps the id, as
     // Writes: store (2), label (3), attributes (4), value (5); the value's record is from the last.
     CHECK(v.epoch == 5);
     CHECK(v.entries[0].recordVersion == 5);
+}
+
+TEST_CASE("Ask: another program's question, shown with its requester, answered, nothing kept; no vault needed")
+{
+    Rig rig(false); // no vault at all: askpass works before enrolment
+    Who helper{ "exe:/usr/bin/bsecret-askpass", "/usr/bin/bsecret-askpass" };
+    helper.parent = { "/usr/bin/ssh-add", "ssh-add" };
+    helper.grandparent = { "", "gpg-agent" };
+    rig.bqs->answer({ pin("my passphrase") });
+    auto r =
+            rig.call(AskRequest{ AskKind::Secret, "T", "Enter passphrase for key:", "P:", "Yes", "No", "rep" }, helper);
+    REQUIRE_FALSE(r.status);
+    const auto &a = std::get<AskReply>(r.body);
+    CHECK(a.yes);
+    CHECK(text(a.value) == "my passphrase");
+    auto seen = rig.bqs->seen(1);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].type == kAskPrompt);
+    CHECK(seen[0].exe == "/usr/bin/bsecret-askpass");
+    CHECK(seen[0].requester == "/usr/bin/ssh-add");
+    CHECK(seen[0].requesterName == "ssh-add");
+    CHECK(seen[0].starter.empty()); // not identifiable: only its own name
+    CHECK(seen[0].starterName == "gpg-agent");
+    CHECK(seen[0].reported == "rep");
+    CHECK(seen[0].kind == AskKind::Secret);
+    CHECK(seen[0].title == "T");
+    CHECK(seen[0].description == "Enter passphrase for key:");
+    CHECK(seen[0].prompt == "P:");
+    CHECK(seen[0].ok == "Yes");
+    CHECK(seen[0].cancel == "No");
+
+    rig.bqs->clear();
+    rig.bqs->answer({ cancel(), pin(""), pin("bytes for a yes/no") });
+    CHECK_FALSE(std::get<AskReply>(rig.call(AskRequest{ AskKind::Secret, {}, "d", {}, {}, {}, {} }, helper).body).yes);
+    auto yes = rig.call(AskRequest{ AskKind::Confirm, {}, "Allow use of key?", {}, {}, {}, {} }, helper);
+    REQUIRE_FALSE(yes.status);
+    CHECK(std::get<AskReply>(yes.body).yes);
+    CHECK(std::get<AskReply>(yes.body).value.empty());
+    CHECK(rig.callError(AskRequest{ AskKind::Confirm, {}, "d", {}, {}, {}, {} }, helper) == Errc::Malformed);
+    CHECK(rig.core->locked()); // nothing about the vault changed
+}
+
+TEST_CASE("Ask while the vault is locked asks no unlock; Ask refused by B.QS is an error")
+{
+    Rig rig; // a vault, locked
+    rig.bqs->answer({ pin("x") });
+    CHECK(std::get<AskReply>(rig.call(AskRequest{ AskKind::Text, {}, "Username:", {}, {}, {}, {} }).body).yes);
+    auto seen = rig.bqs->seen(1);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].type == kAskPrompt); // no Unlock prompt before it
+    CHECK(rig.core->locked());
+    rig.bqs->clear();
+    // Nothing scripted: the fake B.QS answers Policy, as B.QS does for a prompt it cannot show.
+    CHECK(rig.callError(AskRequest{ AskKind::Secret, {}, "d", {}, {}, {}, {} }) == Errc::Policy);
 }
 
 TEST_CASE("Hmac and Derive work from the value without releasing it, and ask no consent")

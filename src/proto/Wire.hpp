@@ -34,6 +34,18 @@ struct Attribute
 };
 using Attributes = std::vector<Attribute>;
 
+// A program's own question (native Ask, Ask prompt; docs/protocols.md §1, §3), drawn by B.QS.
+enum class AskKind : uint8_t {
+    Secret = 1, // a hidden answer
+    NewSecret = 2, // a hidden answer B.QS asks for twice
+    Text = 3, // a visible answer
+    Confirm = 4, // yes or no
+    Message = 5, // one button
+};
+constexpr uint8_t kLastAskKind = static_cast<uint8_t>(AskKind::Message);
+constexpr size_t kMaxAskText = 4096; // the description
+constexpr size_t kMaxAskAnswer = 255;
+
 // A reply's status: nothing for success, else the error (detail as i32 on the wire).
 using ReplyStatus = std::optional<Error>;
 

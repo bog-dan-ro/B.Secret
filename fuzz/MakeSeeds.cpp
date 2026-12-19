@@ -88,12 +88,67 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodeRequest(buf, 1, UpdateRequest{ id, kUpdateValue, {}, {}, "text/plain", view("value") }));
     ok &= add(encodeRequest(buf, 1, UnlockRequest{}));
     ok &= add(encodeReply(buf, Op::Item, 1, ItemReply{ item }));
+    // Ask (askpass, pinentry) and the peer's ancestry.
+    ok &= add(encodeRequest(buf, 1,
+                            AskRequest{ AskKind::NewSecret, "title", "Enter a passphrase", "Passphrase:", "OK",
+                                        "Cancel", "process 1 (uid 1000) on host" }));
+    ok &= add(encodeReply(buf, Op::Ask, 1, AskReply{ true, view("secret") }));
+    ok &= add(encodeReply(buf, Op::Ask, 1, AskReply{ false, {} }));
+    const AskPrompt ask{ "/usr/bin/bsecret-askpass",
+                         "/usr/bin/ssh-add",
+                         "ssh-add",
+                         "",
+                         "gpg-agent",
+                         "process 1",
+                         AskKind::Secret,
+                         "t",
+                         "Enter passphrase for key:",
+                         "P:",
+                         "OK",
+                         "No" };
+    ok &= add(encodePrompt(buf, 7, ask));
+    ok &= add(encodeAnswer(buf, kAskPrompt, 7, UnlockAnswer{ false, {} }));
+    {
+        static uint8_t inner[kMaxMessage];
+        auto status = encodeRequest(inner, 1, StatusRequest{});
+        const Bytes innerBytes = status ? Bytes(status->begin(), status->end()) : Bytes{};
+        const Bytes owner2 = { 'e', 'x', 'e', ':', '/', 'a' };
+        ok &= add(encodeForward(
+                buf, { 8, { owner2, "/a", 1, 1000, 2, { "/usr/bin/ssh", "ssh" }, { "", "bash" } }, innerBytes }));
+    }
     ok &= add(encodeAnswer(buf, kNewSecretPrompt, 5, UnlockAnswer{ false, view("passphrase") }));
     ok &= add(encodeAnswer(buf, kShowSecretPrompt, 6, Consent::AllowOnce));
     ok &= add(encodeAnswerError(buf, kUnlockPrompt, 2, { Errc::Policy }));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;
+}
+
+// gpg-agent 2.4.9's conversations with a pinentry (findings/bsecret-askpass-agent-20261219/pinentry.log).
+bool pinentrySeeds(const std::string &dir)
+{
+    static constexpr const char *kOptions =
+            "OPTION no-grab\nOPTION ttytype=xterm-256color\nOPTION allow-external-password-cache\n"
+            "OPTION default-ok=_OK\nOPTION default-cancel=_Cancel\nOPTION owner=625071/1000 dragon\n"
+            "GETINFO flavor\nGETINFO version\nGETINFO ttyinfo\nGETINFO pid\n";
+    const std::string seeds[] = {
+        std::string(kOptions)
+                + "SETKEYINFO --clear\nSETDESC Please enter the passphrase to%0Aprotect your new key\n"
+                  "SETPROMPT Passphrase:\nSETREPEATERROR does not match - try again\nSETREPEATOK Passphrases match.\n"
+                  "SETREPEAT Repeat:\nGETPIN\nBYE\n",
+        std::string(kOptions)
+                + "SETDESC Warning: You have entered an insecure passphrase.%0A%0A\n"
+                  "SETOK Take this one anyway\nSETCANCEL Enter new passphrase\nCONFIRM\nBYE\n",
+        std::string(kOptions)
+                + "SETKEYINFO n/903ECD96B52194DE0EB036E165754410FF24C2DF\n"
+                  "SETDESC Please enter the passphrase to unlock the OpenPGP secret key:%0A%22Probe%22%0A\n"
+                  "SETPROMPT Passphrase:\nSETERROR Bad passphrase\nGETPIN\nRESET\nCONFIRM --one-button\nMESSAGE\nBYE\n",
+    };
+    for (size_t i = 0; i < std::size(seeds); ++i) {
+        if (!save(dir + "/seed-" + std::to_string(i), Bytes(seeds[i].begin(), seeds[i].end())))
+            return false;
+    }
+    return true;
 }
 
 // The "< hex" lines of a transcript, framed as FuzzPiv.cpp reads them.
@@ -117,10 +172,12 @@ bool pivSeed(const std::string &dir, const std::string &transcript)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 && argc != 5) {
-        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR [PIV_DIR TRANSCRIPT]\n", argv[0]);
+    if (argc != 3 && argc != 5 && argc != 6) {
+        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR [PIV_DIR TRANSCRIPT [PINENTRY_DIR]]\n", argv[0]);
         return 2;
     }
+    if (argc == 6 && !pinentrySeeds(argv[5]))
+        return 1;
     const std::string dir = argv[1];
     if (!protoSeeds(argv[2]))
         return 1;

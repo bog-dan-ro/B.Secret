@@ -60,6 +60,9 @@ private:
         uint32_t pid = 0;
         uint32_t uid = 0;
         uint64_t cgroupId = 0;
+        // Who started the client, and who started that one (empty: none, or not identifiable): what an
+        // Ask prompt shows as the requester.
+        std::string parentExe, parentName, grandparentExe, grandparentName;
     };
 
     Broker() = default;

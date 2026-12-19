@@ -16,6 +16,7 @@
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/pidfd.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -231,4 +232,111 @@ TEST_CASE("Not a socket, or not connected: refused")
     CHECK(peerIdentity(file.get()).error().detail == ENOTSOCK);
     Fd unconnected(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     CHECK_FALSE(peerIdentity(unconnected.get()));
+}
+
+namespace {
+
+Fd pidfdOf(pid_t pid)
+{
+    Fd fd(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
+    REQUIRE(fd);
+    return fd;
+}
+
+// A child that waits on a pipe, so that its parent stays its parent until the test lets it go.
+struct Waiter
+{
+    pid_t pid = -1;
+    int release = -1;
+    Waiter()
+    {
+        int fds[2];
+        REQUIRE(pipe2(fds, O_CLOEXEC) == 0);
+        pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            ::close(fds[1]); // else this copy of the write end keeps the read from ever seeing EOF
+            char c;
+            if (read(fds[0], &c, 1) < 0)
+                _exit(1);
+            _exit(0);
+        }
+        ::close(fds[0]);
+        release = fds[1];
+    }
+    ~Waiter()
+    {
+        ::close(release);
+        waitpid(pid, nullptr, 0);
+    }
+};
+
+std::string selfName()
+{
+    char name[64] = {};
+    const Fd fd(open("/proc/self/comm", O_RDONLY | O_CLOEXEC));
+    const ssize_t n = read(fd.get(), name, sizeof name);
+    REQUIRE(n > 0);
+    return std::string(name, static_cast<size_t>(n - 1));
+}
+
+} // namespace
+
+TEST_CASE("parentOf: a child's parent is this process, by exe and name; the parent's parent follows")
+{
+    Waiter w;
+    auto parent = parentOf(pidfdOf(w.pid).get());
+    REQUIRE(parent);
+    CHECK(parent->exe == selfExe());
+    CHECK(parent->name == selfName());
+    auto grandparent = parentOf(parent->pidfd.get());
+    if (getppid() > 1) {
+        REQUIRE(grandparent);
+        char link[PATH_MAX] = {};
+        char path[48];
+        std::snprintf(path, sizeof path, "/proc/%d/exe", static_cast<int>(getppid()));
+        if (readlink(path, link, sizeof link - 1) > 0)
+            CHECK(grandparent->exe == link);
+        else
+            CHECK(grandparent->exe.empty()); // our own parent hides its exe (non-dumpable)
+    }
+}
+
+TEST_CASE("parentOf: a non-dumpable parent gives its name, never its exe")
+{
+    // A middle process that makes itself non-dumpable and forks the child the test asks about.
+    int fds[2], report[2];
+    REQUIRE(pipe2(fds, O_CLOEXEC) == 0);
+    REQUIRE(pipe2(report, O_CLOEXEC) == 0);
+    const pid_t middle = fork();
+    REQUIRE(middle >= 0);
+    if (middle == 0) {
+        prctl(PR_SET_NAME, "hiddenparent");
+        prctl(PR_SET_DUMPABLE, 0);
+        ::close(fds[1]);
+        ::close(report[0]);
+        const pid_t child = fork();
+        if (child == 0) {
+            char c;
+            if (read(fds[0], &c, 1) < 0)
+                _exit(1);
+            _exit(0);
+        }
+        if (write(report[1], &child, sizeof child) != sizeof child)
+            _exit(1);
+        waitpid(child, nullptr, 0);
+        _exit(0);
+    }
+    ::close(fds[0]);
+    ::close(report[1]);
+    pid_t child = -1;
+    REQUIRE(read(report[0], &child, sizeof child) == sizeof child);
+    ::close(report[0]);
+    auto parent = parentOf(pidfdOf(child).get());
+    ::close(fds[1]);
+    waitpid(middle, nullptr, 0);
+    REQUIRE(parent);
+    CHECK(parent->name == "hiddenparent");
+    if (geteuid() != 0) // root (CAP_SYS_PTRACE) still reads a non-dumpable process's exe
+        CHECK(parent->exe.empty());
 }

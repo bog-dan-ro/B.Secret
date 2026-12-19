@@ -36,6 +36,18 @@ Result<PeerIdentity> peerIdentity(int socket);
 // The same from a pidfd obtained elsewhere (SCM_PIDFD, a D-Bus ProcessFD).
 Result<PeerIdentity> pidfdIdentity(Fd pidfd);
 
+// A process the peer descends from (askpass's requester and who started it, handoff 05).
+struct Ancestor
+{
+    Fd pidfd;
+    std::string exe; // empty: not readable — a non-dumpable process hides it from the user's other processes
+    std::string name; // its comm: the name the process gives itself, a hint only
+};
+// The parent of the process pidfd names. Race-free: the parent's pidfd is opened by the child's ppid and
+// kept only if the child's ppid is unchanged afterwards (a parent that had died would have left the child
+// reparented). NotFound when the parent is pid 1 or outside our pid namespace.
+Result<Ancestor> parentOf(int pidfd);
+
 // The owner id the vault binds secrets to: "exe:" followed by the executable's path. Errc::Policy for
 // an executable that no longer exists under its path (deleted or replaced: " (deleted)", which also
 // covers memfd and other anonymous executables); TooLarge above the format's 255 bytes.

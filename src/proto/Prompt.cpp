@@ -5,8 +5,8 @@ namespace bsecret::proto {
 
 namespace {
 
-constexpr uint16_t kTypes[] = { kUnlockPrompt,       kConsentPrompt,   kStateNote,
-                                kConfirmEnrolPrompt, kNewSecretPrompt, kShowSecretPrompt };
+constexpr uint16_t kTypes[] = { kUnlockPrompt,    kConsentPrompt,    kStateNote, kConfirmEnrolPrompt,
+                                kNewSecretPrompt, kShowSecretPrompt, kAskPrompt };
 static_assert(std::size(kTypes) == std::variant_size_v<Prompt>);
 
 constexpr size_t kMaxItems = 16;
@@ -14,7 +14,17 @@ constexpr size_t kMaxItems = 16;
 bool answerable(uint16_t type)
 {
     return type == kUnlockPrompt || type == kConsentPrompt || type == kConfirmEnrolPrompt || type == kNewSecretPrompt
-            || type == kShowSecretPrompt;
+            || type == kShowSecretPrompt || type == kAskPrompt;
+}
+
+// An answer's byte bounds by prompt type: an Ask's answer may be empty (a confirmation, an empty text).
+size_t minAnswer(uint16_t type)
+{
+    return type == kAskPrompt ? 0 : 1;
+}
+size_t maxAnswer(uint16_t type)
+{
+    return type == kAskPrompt ? kMaxAskAnswer : kMaxPin;
 }
 
 void body(SpanWriter &out, const UnlockPrompt &p)
@@ -54,6 +64,24 @@ void body(SpanWriter &out, const ShowSecretPrompt &p)
 {
     out.u16(p.custody);
     wire::str8(out, p.text);
+}
+void body(SpanWriter &out, const AskPrompt &p)
+{
+    if (static_cast<uint8_t>(p.kind) < 1 || static_cast<uint8_t>(p.kind) > kLastAskKind
+        || p.description.size() > kMaxAskText || p.exe.empty())
+        return out.fail();
+    wire::str16(out, p.exe);
+    wire::str16(out, p.requester);
+    wire::str8(out, p.requesterName);
+    wire::str16(out, p.starter);
+    wire::str8(out, p.starterName);
+    wire::str8(out, p.reported);
+    out.u8(static_cast<uint8_t>(p.kind));
+    wire::str8(out, p.title);
+    wire::str16(out, p.description);
+    wire::str8(out, p.prompt);
+    wire::str8(out, p.ok);
+    wire::str8(out, p.cancel);
 }
 
 Result<Prompt> readPrompt(uint16_t type, Reader &in)
@@ -101,6 +129,25 @@ Result<Prompt> readPrompt(uint16_t type, Reader &in)
         p.text = wire::str8(in);
         return p;
     }
+    case kAskPrompt: {
+        AskPrompt p;
+        p.exe = wire::str16(in);
+        p.requester = wire::str16(in);
+        p.requesterName = wire::str8(in);
+        p.starter = wire::str16(in);
+        p.starterName = wire::str8(in);
+        p.reported = wire::str8(in);
+        const uint8_t kind = in.u8();
+        p.kind = static_cast<AskKind>(kind);
+        p.title = wire::str8(in);
+        p.description = wire::str16(in);
+        p.prompt = wire::str8(in);
+        p.ok = wire::str8(in);
+        p.cancel = wire::str8(in);
+        if (kind < 1 || kind > kLastAskKind || p.description.size() > kMaxAskText || p.exe.empty())
+            in.fail();
+        return p;
+    }
     default:
         return fail(Errc::Unsupported);
     }
@@ -115,7 +162,7 @@ uint16_t typeOf(const Prompt &prompt)
 
 bool takesSecret(uint16_t promptType)
 {
-    return promptType == kUnlockPrompt || promptType == kNewSecretPrompt;
+    return promptType == kUnlockPrompt || promptType == kNewSecretPrompt || promptType == kAskPrompt;
 }
 
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt)
@@ -157,7 +204,7 @@ Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint3
         if (unlock->cancelled) {
             w.u8(0);
         } else {
-            if (unlock->pin.empty() || unlock->pin.size() > kMaxPin)
+            if (unlock->pin.size() < minAnswer(promptType) || unlock->pin.size() > maxAnswer(promptType))
                 return fail(Errc::Malformed);
             w.u8(1);
             w.u8(static_cast<uint8_t>(unlock->pin.size()));
@@ -207,7 +254,7 @@ Result<DecodedAnswer> decodeAnswer(ByteView message)
             u.cancelled = a == 0;
             if (a == 1) {
                 const uint8_t n = in.u8();
-                if (n < 1 || n > kMaxPin)
+                if (n < minAnswer(type) || n > maxAnswer(type))
                     in.fail();
                 u.pin = in.bytes(n);
             } else if (a != 0) {

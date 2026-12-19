@@ -172,6 +172,14 @@ void Broker::accept()
             c->refused = owner.error();
             audit::event("refused", { { "reason", "owner" }, { "exe", peer->exe } });
         }
+        if (auto parent = identity::parentOf(peer->pidfd.get())) {
+            c->parentExe = parent->exe;
+            c->parentName = parent->name;
+            if (auto grandparent = identity::parentOf(parent->pidfd.get())) {
+                c->grandparentExe = grandparent->exe;
+                c->grandparentName = grandparent->name;
+            }
+        }
         sd_event_source *source = nullptr;
         if (sd_event_add_io(m_event.get(), &source, fd.get(), EPOLLIN, onClient, c.get()) < 0)
             continue;
@@ -202,7 +210,13 @@ void Broker::read(Client &c)
         if (error)
             reply(c, *error);
     } else {
-        const proto::Peer peer{ c.owner, c.exe, c.pid, c.uid, c.cgroupId };
+        const proto::Peer peer{ c.owner,
+                                c.exe,
+                                c.pid,
+                                c.uid,
+                                c.cgroupId,
+                                { c.parentExe, c.parentName },
+                                { c.grandparentExe, c.grandparentName } };
         if (auto forward = proto::encodeForward(m_tx, { c.id, peer, message })) {
             toCore(*forward);
             sd_event_source_set_enabled(c.source.get(), SD_EVENT_OFF); // one request at a time

@@ -59,6 +59,7 @@ private:
     Result<ByteView> derive(const proto::Peer &peer, const proto::Header &h, const proto::DeriveRequest &r);
     Result<ByteView> enrol(const proto::Peer &peer, const proto::Header &h, const proto::EnrolRequest &r);
     Result<ByteView> item(const proto::Peer &peer, const proto::Header &h, const proto::ItemRequest &r);
+    Result<ByteView> ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r);
     Result<ByteView> update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r);
 
     std::string m_dir;
