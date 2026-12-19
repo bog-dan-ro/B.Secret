@@ -45,12 +45,13 @@ inline bool waitFor(const std::function<bool()> &condition)
     return condition();
 }
 
-// Starts bsecret-core in root's HOME and XDG directories with promptFd as its fd 3; extra: more of its
-// environment (e.g. DBUS_SESSION_BUS_ADDRESS: without it the broker serves no Secret Service).
+// Starts bsecret-core in root's HOME and XDG directories with promptFd as its fd 3, its audit lines on
+// stderr (not the user's journal); extra: more of its environment (e.g. DBUS_SESSION_BUS_ADDRESS:
+// without it the broker serves no Secret Service).
 inline pid_t startCore(const std::string &root, int promptFd, const std::vector<std::string> &extra = {})
 {
     std::vector<std::string> env = { "HOME=" + root, "XDG_RUNTIME_DIR=" + root + "/run",
-                                     "XDG_DATA_HOME=" + root + "/data" };
+                                     "XDG_DATA_HOME=" + root + "/data", "BSECRET_AUDIT=stderr" };
     env.insert(env.end(), extra.begin(), extra.end());
     std::vector<char *> envp;
     for (std::string &e : env)

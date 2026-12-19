@@ -19,6 +19,8 @@ constexpr uint16_t kCustodyPiv = 2;
 constexpr uint16_t kCustodyTpm = 3;
 constexpr uint16_t kCustodyPassphrase = 4;
 constexpr uint16_t kCustodyRecovery = 5;
+// "card", "tpm", "passphrase", "recovery" or "other": for people and the audit log.
+std::string_view custodyName(uint16_t type);
 constexpr size_t kMaxEnrol = 16;
 constexpr size_t kMaxCustodyLabel = 64;
 

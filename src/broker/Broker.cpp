@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Broker.hpp"
 
+#include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
 #include "identity/Identity.hpp"
 #include "proto/CoreChannel.hpp"
@@ -30,8 +31,10 @@ ssize_t receive(int fd, std::vector<uint8_t> &buf, size_t limit)
     const ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     if (n < 0)
         return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? -1 : 0;
-    if (msg.msg_flags & MSG_TRUNC)
+    if (msg.msg_flags & MSG_TRUNC) {
+        audit::event("refused", { { "reason", "oversized" } });
         return 0;
+    }
     return n;
 }
 
@@ -141,8 +144,19 @@ void Broker::accept()
         if (m_clients.size() >= kMaxClients)
             continue;
         auto peer = identity::peerIdentity(fd.get());
-        if (!peer || peer->uid != geteuid())
-            continue; // unidentifiable, or another user (root): not served
+        if (!peer) {
+            const std::string detail = std::to_string(peer.error().detail);
+            audit::event("refused",
+                         { { "reason", "unidentifiable" },
+                           { "error", audit::errorName(peer.error().code) },
+                           { "detail", detail } });
+            continue;
+        }
+        if (peer->uid != geteuid()) { // another user (root): not served
+            const std::string uid = std::to_string(peer->uid);
+            audit::event("refused", { { "reason", "uid" }, { "uid", uid }, { "exe", peer->exe } });
+            continue;
+        }
         auto c = std::make_unique<Client>();
         c->broker = this;
         c->id = m_next++;
@@ -152,10 +166,12 @@ void Broker::accept()
         c->pid = static_cast<uint32_t>(peer->pid);
         c->uid = peer->uid;
         c->cgroupId = peer->cgroupId;
-        if (auto owner = identity::ownerId(*peer))
+        if (auto owner = identity::ownerId(*peer)) {
             c->owner = std::move(*owner);
-        else
+        } else {
             c->refused = owner.error();
+            audit::event("refused", { { "reason", "owner" }, { "exe", peer->exe } });
+        }
         sd_event_source *source = nullptr;
         if (sd_event_add_io(m_event.get(), &source, fd.get(), EPOLLIN, onClient, c.get()) < 0)
             continue;

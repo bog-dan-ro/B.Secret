@@ -12,6 +12,7 @@
 #include "proto/Native.hpp"
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -46,6 +47,8 @@ private:
     crypto::Key master() const;
     const vault::Entry *findOwn(ByteView owner, const proto::SecretId &id) const;
     Result<void> consent(const proto::Peer &peer, const vault::Entry &entry);
+    void audit(proto::Op op, const proto::Peer &peer, const proto::Request &request,
+               const Result<ByteView> &reply) const;
 
     Result<ByteView> status(const proto::Header &h);
     Result<ByteView> store(const proto::Peer &peer, const proto::Header &h, const proto::StoreRequest &r);
@@ -67,6 +70,9 @@ private:
     SecureBuffer m_master; // empty while locked
     vault::Vault m_vault; // the decrypted index (metadata only) while unlocked
     std::set<std::pair<Bytes, proto::SecretId>> m_grants; // consent "until lock"
+    // For the request's audit line: the id a Store made, the consent decision of a Get.
+    std::optional<proto::SecretId> m_storedId;
+    const char *m_decision = nullptr;
 };
 
 } // namespace bsecret::core

@@ -3,6 +3,7 @@
 
 #include "SecretServiceWire.hpp"
 
+#include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
 #include "identity/Identity.hpp"
 #include "proto/CoreChannel.hpp"
@@ -127,7 +128,7 @@ std::unique_ptr<SecretService> SecretService::start(sd_event *event, ToCore toCo
         const char *exe = "?";
         if (sd_bus_get_name_creds(bus, kName, SD_BUS_CREDS_EXE, &creds) >= 0)
             sd_bus_creds_get_exe(creds, &exe);
-        std::fprintf(stderr, "bsecretd: no Secret Service: %s belongs to %s (%s)\n", kName, exe, std::strerror(-r));
+        audit::event("bus-name-taken", { { "name", kName }, { "owner", exe } });
         sd_bus_creds_unref(creds);
         return nullptr;
     }
@@ -415,14 +416,20 @@ void SecretService::identified(Call &c, sd_bus_message *credentials)
         if (r >= 0)
             r = sd_bus_message_exit_container(credentials);
     }
-    if (r < 0 || fd < 0 || uid != geteuid())
+    if (r < 0 || fd < 0 || uid != geteuid()) {
+        audit::event("refused", { { "reason", "unidentifiable" }, { "via", "bus" } });
         return fail(c, kErrAccessDenied, "the caller cannot be identified");
+    }
     auto peer = identity::pidfdIdentity(Fd(fcntl(fd, F_DUPFD_CLOEXEC, 3)));
-    if (!peer || peer->uid != geteuid())
+    if (!peer || peer->uid != geteuid()) {
+        audit::event("refused", { { "reason", "unidentifiable" }, { "via", "bus" } });
         return fail(c, kErrAccessDenied, "the caller cannot be identified");
+    }
     auto owner = identity::ownerId(*peer);
-    if (!owner)
+    if (!owner) {
+        audit::event("refused", { { "reason", "owner" }, { "via", "bus" }, { "exe", peer->exe } });
         return fail(c, owner.error());
+    }
     c.owner = std::move(*owner);
     c.exe = peer->exe;
     c.pid = static_cast<uint32_t>(peer->pid);

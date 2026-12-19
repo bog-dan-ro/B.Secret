@@ -3,6 +3,7 @@
 
 #include "Enrol.hpp"
 
+#include "base/Audit.hpp"
 #include "identity/Identity.hpp"
 #include "vault/VaultFile.hpp"
 
@@ -134,13 +135,78 @@ Result<ByteView> Core::handle(const proto::Peer &peer, ByteView message)
     identity::PeerIdentity claimed;
     claimed.exe = std::string(peer.exe);
     const auto owner = identity::ownerId(claimed);
-    if (peer.uid != geteuid() || !owner || !sameBytes(*owner, peer.owner))
+    if (peer.uid != geteuid() || !owner || !sameBytes(*owner, peer.owner)) {
+        audit::event("refused", { { "reason", "peer" }, { "exe", peer.exe } });
         return proto::encodeError(m_reply.span(), op, h.id, { Errc::Policy });
+    }
 
+    m_storedId.reset();
+    m_decision = nullptr;
     auto reply = run(peer, h, decoded->request);
+    audit(op, peer, decoded->request, reply);
     if (!reply)
         return proto::encodeError(m_reply.span(), op, h.id, reply.error());
     return reply;
+}
+
+// The request's audit line (docs/hardening.md): what releases or changes a secret, enrolment and lock.
+// Not Status, Search or Item, which release nothing; an unlock is logged per attempt (Unlock.cpp).
+void Core::audit(proto::Op op, const proto::Peer &peer, const proto::Request &request,
+                 const Result<ByteView> &reply) const
+{
+    const char *name = nullptr;
+    switch (op) {
+    case proto::Op::Store:
+        name = "store";
+        break;
+    case proto::Op::Get:
+        name = "get";
+        break;
+    case proto::Op::Delete:
+        name = "delete";
+        break;
+    case proto::Op::Hmac:
+        name = "hmac";
+        break;
+    case proto::Op::Derive:
+        name = "derive";
+        break;
+    case proto::Op::Update:
+        name = "update";
+        break;
+    case proto::Op::Lock:
+        name = "lock";
+        break;
+    case proto::Op::Enrol:
+        name = "enrol";
+        break;
+    default:
+        return;
+    }
+    const char *result = reply ? "ok" : audit::errorName(reply.error().code);
+    if (const auto *e = std::get_if<proto::EnrolRequest>(&request)) {
+        std::string custodies;
+        for (const proto::WantedRecipient &w : e->recipients)
+            custodies += (custodies.empty() ? "" : ",") + std::string(proto::custodyName(w.type));
+        audit::event(name, { { "exe", peer.exe }, { "custodies", custodies }, { "result", result } });
+        return;
+    }
+    if (op == proto::Op::Lock) {
+        audit::event(name, { { "exe", peer.exe }, { "reason", "request" }, { "result", result } });
+        return;
+    }
+    std::optional<proto::SecretId> id = m_storedId;
+    std::visit(
+            [&](const auto &r) {
+                if constexpr (requires { r.id; })
+                    id = r.id;
+            },
+            request);
+    const std::string idHex = id ? audit::hex(*id) : std::string("-");
+    if (m_decision)
+        audit::event(name, { { "exe", peer.exe }, { "id", idHex }, { "decision", m_decision }, { "result", result } });
+    else
+        audit::event(name, { { "exe", peer.exe }, { "id", idHex }, { "result", result } });
 }
 
 Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, const proto::Request &request)
@@ -219,16 +285,23 @@ const vault::Entry *Core::findOwn(ByteView owner, const proto::SecretId &id) con
 Result<void> Core::consent(const proto::Peer &peer, const vault::Entry &entry)
 {
     auto grant = std::pair{ Bytes(entry.owner), entry.id };
-    if (m_grants.contains(grant))
+    if (m_grants.contains(grant)) {
+        m_decision = "granted"; // "until lock", given earlier
         return {};
+    }
     auto answer = m_prompter->ask(proto::ConsentPrompt{ peer.exe, entry.label, static_cast<uint8_t>(proto::Op::Get) });
     if (!answer)
         return std::unexpected(answer.error());
     const auto consent = std::get<proto::Consent>(*answer);
-    if (consent == proto::Consent::Deny)
+    if (consent == proto::Consent::Deny) {
+        m_decision = "denied";
         return fail(Errc::Policy);
-    if (consent == proto::Consent::AllowUntilLock)
+    }
+    m_decision = "once";
+    if (consent == proto::Consent::AllowUntilLock) {
+        m_decision = "until-lock";
         m_grants.insert(std::move(grant));
+    }
     return {};
 }
 
@@ -270,6 +343,7 @@ Result<ByteView> Core::store(const proto::Peer &peer, const proto::Header &h, co
     auto id = vault::putSecret(next, master(), std::move(e), r.value);
     if (!id)
         return std::unexpected(id.error());
+    m_storedId = *id;
     if (auto committed = commit(std::move(next)); !committed)
         return std::unexpected(committed.error());
     return proto::encodeReply(m_reply.span(), proto::Op::Store, h.id, proto::StoreReply{ *id });

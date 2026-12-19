@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Unlock.hpp"
 
+#include "base/Audit.hpp"
 #include "custody/Passphrase.hpp"
 #include "custody/Recovery.hpp"
 #include "custody/piv/Piv.hpp"
+#include "proto/Native.hpp"
 #ifdef BSECRET_HAVE_TPM
 #  include "custody/tpm/Tpm.hpp"
 #endif
@@ -71,6 +73,20 @@ Result<SecureBuffer> unwrap(const vault::Recipient &r, ByteView secret, int trie
     }
 }
 
+// One audit line per attempt: the custody and how it ended (never the PIN or passphrase).
+void logUnlock(uint16_t type, std::string_view result)
+{
+    audit::event("unlock", { { "custody", proto::custodyName(type) }, { "result", result } });
+}
+
+void logUnlock(uint16_t type, const Error &e)
+{
+    const std::string detail = std::to_string(e.detail); // the tries left for a refused PIN
+    audit::event(
+            "unlock",
+            { { "custody", proto::custodyName(type) }, { "result", audit::errorName(e.code) }, { "detail", detail } });
+}
+
 } // namespace
 
 Result<SecureBuffer> unlockMaster(const vault::Outer &outer, Prompter &prompter, const Custodies &custodies)
@@ -82,20 +98,30 @@ Result<SecureBuffer> unlockMaster(const vault::Outer &outer, Prompter &prompter,
             int tries = proto::kTriesUnknown;
             if (r.type == vault::kTypePivP384) {
                 auto left = piv::pinTries(*custodies.card);
-                if (!left || *left == 0)
-                    break; // no card, another card's error, or blocked: the next recipient
+                if (!left || *left == 0) { // no card, another card's error, or blocked: the next recipient
+                    if (left)
+                        logUnlock(r.type, "pin-blocked");
+                    else
+                        logUnlock(r.type, left.error());
+                    break;
+                }
                 tries = *left;
             }
             auto answer = prompter.ask(proto::UnlockPrompt{ r.type, label(r), static_cast<int16_t>(tries) });
             if (!answer)
                 return std::unexpected(answer.error());
             const auto &unlock = std::get<proto::UnlockAnswer>(*answer);
-            if (unlock.cancelled)
+            if (unlock.cancelled) {
+                logUnlock(r.type, "cancelled");
                 break;
+            }
             auto master = unwrap(r, unlock.pin, tries, outer.header.id, custodies);
             prompter.wipe();
-            if (master)
+            if (master) {
+                logUnlock(r.type, "ok");
                 return master;
+            }
+            logUnlock(r.type, master.error());
             if (!retry(r, master.error().code))
                 break;
         }

@@ -414,4 +414,20 @@ Result<DecodedReply> decodeReply(ByteView message)
     return reply;
 }
 
+std::string_view custodyName(uint16_t type)
+{
+    switch (type) {
+    case kCustodyPiv:
+        return "card";
+    case kCustodyTpm:
+        return "tpm";
+    case kCustodyPassphrase:
+        return "passphrase";
+    case kCustodyRecovery:
+        return "recovery";
+    default:
+        return "other";
+    }
+}
+
 } // namespace bsecret::proto

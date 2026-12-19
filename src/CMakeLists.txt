@@ -4,9 +4,11 @@ include(GNUInstallDirs)
 
 # libc only
 add_library(bsecret_base STATIC
+    base/Audit.cpp base/Audit.hpp
     base/Bytes.cpp base/Bytes.hpp
     base/Error.cpp base/Error.hpp
     base/Fd.hpp
+    base/Process.cpp base/Process.hpp
     base/SecureArena.cpp base/SecureArena.hpp)
 target_include_directories(bsecret_base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -56,6 +58,7 @@ endif()
 
 # bsecret-core's request handling, unlock and prompt client; the executable comes with the broker.
 add_library(bsecret_core STATIC
+    core/Confine.cpp core/Confine.hpp
     core/Core.cpp core/Core.hpp
     core/Enrol.cpp core/Enrol.hpp
     core/Prompter.cpp core/Prompter.hpp

@@ -24,6 +24,10 @@ constexpr size_t kP384SecretSize = 48;
 using Key = std::span<const uint8_t, kKeySize>;
 using Nonce = std::span<const uint8_t, kNonceSize>;
 
+// Before confinement: initialises libsodium, and libcrypto without its config file, so that no config
+// parser runs and neither reads a file later (docs/hardening.md). False if either cannot be.
+[[nodiscard]] bool init();
+
 void randomBytes(std::span<uint8_t> out);
 
 // XChaCha20-Poly1305 (IETF). The result is plain.size() + kTagSize bytes.

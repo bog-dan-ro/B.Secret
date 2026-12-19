@@ -8,7 +8,7 @@ function(bsecret_test name)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-bsecret_test(bsecret-test-base BytesTests.cpp SecureArenaTests.cpp)
+bsecret_test(bsecret-test-base AuditTests.cpp BytesTests.cpp SecureArenaTests.cpp)
 target_link_libraries(bsecret-test-base PRIVATE bsecret_base)
 
 # The exec'd peer of the identity tests (not a test itself: blade-test.sh runs bsecret-test-*).
@@ -23,6 +23,10 @@ target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 
 bsecret_test(bsecret-test-core CoreTests.cpp)
 target_link_libraries(bsecret-test-core PRIVATE bsecret_core)
+
+# The core's confinement, one case per restriction, in forked children; and the broker's flags.
+bsecret_test(bsecret-test-confine ConfineTests.cpp)
+target_link_libraries(bsecret-test-confine PRIVATE bsecret_core)
 
 # The real bsecret-core and bsecretd, with a fake B.QS and this test as the client.
 bsecret_test(bsecret-test-service ServiceTests.cpp)

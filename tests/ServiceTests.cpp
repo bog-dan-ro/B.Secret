@@ -5,6 +5,7 @@
 // The vault has only software custodies (recovery key, passphrase): no test here may open the host's
 // smartcard or TPM. BSECRET_TEST_CORE overrides the core's path (runs outside the build tree).
 #include "ServiceHarness.hpp"
+#include "base/Audit.hpp"
 
 #include <sstream>
 
@@ -35,6 +36,19 @@ pid_t childOf(pid_t parent)
             return static_cast<pid_t>(std::stoi(name));
     }
     return 0;
+}
+
+// A field of /proc/<pid>/status (readable for a non-dumpable process too), "" if absent.
+std::string statusField(pid_t pid, const std::string &key)
+{
+    std::ifstream in("/proc/" + std::to_string(pid) + "/status");
+    for (std::string line; std::getline(in, line);) {
+        if (line.starts_with(key + ":")) {
+            const size_t value = line.find_first_not_of(" \t", key.size() + 1);
+            return value == std::string::npos ? std::string() : line.substr(value);
+        }
+    }
+    return {};
 }
 
 } // namespace
@@ -73,6 +87,31 @@ TEST_CASE("bsecret-core starts bsecretd: socket in a 0700 directory, Status answ
     CHECK(s.bqs->seen().empty());
 }
 
+TEST_CASE("The running core is confined (no_new_privs, no capabilities, seccomp); the broker has no_new_privs")
+{
+    Service s;
+    REQUIRE(waitFor([&] { return statusField(s.core, "NoNewPrivs") == "1"; }));
+    CHECK(statusField(s.core, "CapEff") == "0000000000000000");
+    CHECK(statusField(s.core, "CapPrm") == "0000000000000000");
+#if defined(__x86_64__)
+    CHECK(statusField(s.core, "Seccomp") == "2");
+#endif
+    const pid_t broker = childOf(s.core);
+    REQUIRE(broker > 0);
+    REQUIRE(waitFor([&] { return statusField(broker, "NoNewPrivs") == "1"; }));
+    CHECK(statusField(broker, "Seccomp") == "0");
+    // The core is in its own user namespace, the broker is not (it must read its clients' /proc). The
+    // namespaces of a non-dumpable process are visible to root only.
+    if (geteuid() == 0) {
+        struct stat own, core, brokerNs;
+        REQUIRE(stat("/proc/self/ns/user", &own) == 0);
+        REQUIRE(stat(("/proc/" + std::to_string(s.core) + "/ns/user").c_str(), &core) == 0);
+        REQUIRE(stat(("/proc/" + std::to_string(broker) + "/ns/user").c_str(), &brokerNs) == 0);
+        CHECK(core.st_ino != own.st_ino);
+        CHECK(brokerNs.st_ino == own.st_ino);
+    }
+}
+
 TEST_CASE("A client stores and gets: unlock and consent through B.QS; the owner is the client's executable")
 {
     Service s;
@@ -100,6 +139,58 @@ TEST_CASE("A client stores and gets: unlock and consent through B.QS; the owner 
     const vault::Vault v = s.vault->reopen();
     REQUIRE(v.entries.size() == 1);
     CHECK(text(v.entries[0].owner) == "exe:" + selfExe());
+}
+
+TEST_CASE("The audit lines name the program, the id and the decision; never a value, label or attribute")
+{
+    // The core inherits this test's stderr, where BSECRET_AUDIT=stderr sends its lines: a file for now.
+    char path[] = "/tmp/bsecret-audit-XXXXXX";
+    const Fd log(mkstemp(path));
+    REQUIRE(log);
+    unlink(path);
+    const Fd saved(dup(2));
+    REQUIRE(dup2(log.get(), 2) == 2);
+    std::string id;
+    std::string recovery;
+    {
+        Service s;
+        recovery = s.vault->recoveryText;
+        const Fd c = s.connect();
+        s.bqs->answer({ pin(s.vault->recoveryText) });
+        auto r = s.call(c,
+                        StoreRequest{ false,
+                                      "audit-collection",
+                                      "audit-label",
+                                      { { "audit-name", "audit-attr" } },
+                                      "text/plain",
+                                      view("audit-s3cret") });
+        REQUIRE_FALSE(r.status);
+        const SecretId stored = std::get<StoreReply>(r.body).id;
+        id = audit::hex(stored);
+        s.bqs->answer({ consent(Consent::Deny) });
+        CHECK(s.call(c, GetRequest{ stored }).status);
+        s.bqs->answer({ consent(Consent::AllowOnce) });
+        CHECK_FALSE(s.call(c, GetRequest{ stored }).status);
+        CHECK(s.stop() == 0);
+    }
+    REQUIRE(dup2(saved.get(), 2) == 2);
+    REQUIRE(lseek(log.get(), 0, SEEK_SET) == 0);
+    std::string lines;
+    char buf[4096];
+    for (ssize_t n; (n = read(log.get(), buf, sizeof buf)) > 0;)
+        lines.append(buf, static_cast<size_t>(n));
+    const std::string exe = selfExe();
+    CHECK(lines.find("bsecret-core: audit: start applied=") != std::string::npos);
+    CHECK(lines.find("bsecretd: audit: start applied=nnp") != std::string::npos);
+    CHECK(lines.find("bsecret-core: audit: unlock custody=recovery result=ok") != std::string::npos);
+    CHECK(lines.find("bsecret-core: audit: store exe=" + exe + " id=" + id + " result=ok") != std::string::npos);
+    CHECK(lines.find("bsecret-core: audit: get exe=" + exe + " id=" + id + " decision=denied result=policy")
+          != std::string::npos);
+    CHECK(lines.find("bsecret-core: audit: get exe=" + exe + " id=" + id + " decision=once result=ok")
+          != std::string::npos);
+    for (const char *never : { "audit-s3cret", "audit-label", "audit-name", "audit-attr", "audit-collection" })
+        CHECK(lines.find(never) == std::string::npos);
+    CHECK(lines.find(recovery) == std::string::npos);
 }
 
 TEST_CASE("Replies go to the connection that asked")

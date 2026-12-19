@@ -4,7 +4,9 @@ Hardened secret manager for B.QS: each secret is delivered only to the program t
 vault opens only with a custody key (a PIV smartcard slot, a TPM, a passphrase or a recovery key).
 Work in progress: `bsecret-core`, its broker `bsecretd` and the `bsecret` CLI run, B.QS draws the
 prompts, and `bsecretd` serves the Secret Service API (`org.freedesktop.secrets`, for libsecret and
-QtKeychain programs) on B.QS's session bus ([docs/secret-service.md](docs/secret-service.md)).
+QtKeychain programs) on B.QS's session bus ([docs/secret-service.md](docs/secret-service.md)). The core
+confines itself (namespaces, Landlock, MDWE, seccomp on x86_64), both programs write an audit log to the
+user's journal ([docs/hardening.md](docs/hardening.md)).
 
 ## Build
 
@@ -64,7 +66,7 @@ find, read or use it. `bsecret --help` lists every command.
 
 | Directory | What | May use |
 |---|---|---|
-| `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed) | libc |
+| `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed), the audit log, the process flags both programs set | libc |
 | `src/identity` | the peer of a connected AF_UNIX socket from the kernel (`SO_PEERPIDFD`, `PIDFD_GET_INFO`, exe through the pidfd) and its owner id `exe:<path>` | libc |
 | `src/proto` | frame codecs of the native API, broker↔core and prompt channels ([docs/protocols.md](docs/protocols.md)) | base |
 | `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256, Argon2id, BLAKE2b MAC, padding, P-384 checks and ephemeral ECDH | the only user of libsodium and libcrypto |
@@ -72,11 +74,11 @@ find, read or use it. `bsecret --help` lists every command.
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
 | `src/custody/piv` | PIV card custody, P-384 keys in retired slots only, over an `ApduTransport`; `PcscTransport` | vault, libpcsclite |
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
-| `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
+| `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`, then confines itself: [docs/hardening.md](docs/hardening.md)) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
 | `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event); the Secret Service shim on B.QS's bus (sd-bus) | base, proto, identity, libsystemd; **no crypto** (tested) |
 | `src/cli` | `bsecret`, the command-line client | base, proto; **no crypto** (tested) |
 | `data/dbus` | the config of the session bus B.QS starts: `org.freedesktop.secrets` kept for B.Secret, no monitoring | — |
-| `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs) and every protocol decoder (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto]`) | host only |
+| `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs), every protocol decoder, the card's answers (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto\|piv]`) | host only |
 
 ## For B.QS
 
