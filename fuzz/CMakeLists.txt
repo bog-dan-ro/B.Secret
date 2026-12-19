@@ -20,5 +20,9 @@ add_executable(bsecret-fuzz-pinentry FuzzPinentry.cpp)
 target_link_libraries(bsecret-fuzz-pinentry PRIVATE bsecret_pinentry)
 target_link_options(bsecret-fuzz-pinentry PRIVATE -fsanitize=fuzzer)
 
+add_executable(bsecret-fuzz-ssh FuzzSsh.cpp)
+target_link_libraries(bsecret-fuzz-ssh PRIVATE bsecret_proto)
+target_link_options(bsecret-fuzz-ssh PRIVATE -fsanitize=fuzzer)
+
 add_executable(bsecret-fuzz-seeds MakeSeeds.cpp)
 target_link_libraries(bsecret-fuzz-seeds PRIVATE bsecret_custody bsecret_proto)

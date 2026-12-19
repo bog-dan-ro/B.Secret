@@ -33,7 +33,8 @@ int main()
         std::fputs("bsecretd: XDG_RUNTIME_DIR is not set\n", stderr);
         return 2;
     }
-    auto broker = broker::Broker::create(Fd(3), runtime);
+    const char *agent = std::getenv("BSECRET_SSH_AGENT"); // B.QS's setting, through bsecret-core
+    auto broker = broker::Broker::create(Fd(3), runtime, agent && std::string_view(agent) == "1");
     if (!broker) {
         std::fprintf(stderr, "bsecretd: cannot serve %s/bsecret/socket: %s (%ld)\n", runtime,
                      errorText(broker.error().code), broker.error().detail);

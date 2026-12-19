@@ -61,6 +61,24 @@ constexpr size_t paddedSize(size_t n, size_t block)
 // The data length of a padded buffer, or nothing if the padding is invalid.
 std::optional<size_t> unpad(ByteView buf, size_t block);
 
+// Hashes and signature checks for the SSH agent (Verify.cpp).
+constexpr size_t kSha1Size = 20;
+constexpr size_t kSha256Size = 32;
+constexpr size_t kSha384Size = 48;
+void sha256(std::span<uint8_t, kSha256Size> out, ByteView data);
+void sha384(std::span<uint8_t, kSha384Size> out, ByteView data);
+// For hashed known_hosts names (|1|salt|hash) only.
+void hmacSha1(std::span<uint8_t, kSha1Size> out, ByteView key, ByteView data);
+[[nodiscard]] bool ed25519Verify(std::span<const uint8_t, 32> publicKey, ByteView message,
+                                 std::span<const uint8_t, 64> signature);
+// ECDSA with the curve's SHA-2 (P-256: SHA-256, P-384: SHA-384, P-521: SHA-512) over message; point
+// uncompressed (04 || x || y), r and s big-endian unsigned. A server's host key, not one of ours: P-256 is
+// accepted here.
+enum class Curve { P256, P384, P521 };
+[[nodiscard]] bool ecdsaVerify(Curve curve, ByteView point, ByteView message, ByteView r, ByteView s);
+// RSASSA-PKCS1-v1_5 with SHA-256 (or SHA-512); n (>= 2048 bits) and e big-endian unsigned.
+[[nodiscard]] bool rsaVerify(ByteView n, ByteView e, bool sha512, ByteView message, ByteView signature);
+
 // An uncompressed P-384 point (04 || x || y) that is on the curve and not the identity.
 [[nodiscard]] bool p384Valid(std::span<const uint8_t, kP384PointSize> point);
 // ECDH with a fresh P-384 key pair whose private half is gone when this returns: writes its public

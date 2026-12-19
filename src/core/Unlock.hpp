@@ -22,7 +22,14 @@ struct Custodies
     custody::Argon2Params argon2; // for a passphrase recipient made at enrolment (E3: the format default)
 };
 
+// The master key, and the card PIN when the card opened it: the core keeps that while the vault is unlocked,
+// for SSH signatures (handoff 05, A3); empty otherwise.
+struct Opened
+{
+    SecureBuffer master;
+    SecureBuffer cardPin;
+};
 // Errc::Policy when every recipient was cancelled or unusable; a prompt channel error as it came.
-Result<SecureBuffer> unlockMaster(const vault::Outer &outer, Prompter &prompter, const Custodies &custodies);
+Result<Opened> unlockMaster(const vault::Outer &outer, Prompter &prompter, const Custodies &custodies);
 
 } // namespace bsecret::core

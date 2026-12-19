@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Identity.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -136,6 +137,36 @@ Result<PeerIdentity> peerIdentity(int socket)
     if (getsockopt(socket, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) != 0)
         return systemFail();
     return pidfdIdentity(Fd(fd));
+}
+
+Result<std::vector<std::string>> commandLine(const PeerIdentity &peer, size_t limit)
+{
+    char path[48];
+    std::snprintf(path, sizeof path, "/proc/%d/cmdline", static_cast<int>(peer.pid));
+    const Fd fd(open(path, O_RDONLY | O_CLOEXEC));
+    if (!fd)
+        return systemFail();
+    pidfd_info again;
+    if (!getInfo(peer.pidfd.get(), again, PIDFD_INFO_PID) || again.pid != static_cast<uint32_t>(peer.pid))
+        return fail(Errc::System, ESRCH);
+    std::string text(limit, '\0');
+    size_t length = 0;
+    while (length < limit) {
+        const ssize_t n = read(fd.get(), text.data() + length, limit - length);
+        if (n < 0)
+            return systemFail();
+        if (n == 0)
+            break;
+        length += static_cast<size_t>(n);
+    }
+    text.resize(length);
+    std::vector<std::string> argv;
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find('\0', start), text.size());
+        argv.emplace_back(text, start, end - start);
+        start = end + 1;
+    }
+    return argv;
 }
 
 Result<Bytes> ownerId(const PeerIdentity &peer)

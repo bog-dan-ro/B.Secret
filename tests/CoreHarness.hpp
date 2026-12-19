@@ -24,14 +24,14 @@ namespace bsecret::test {
 using namespace bsecret::proto;
 using namespace std::chrono_literals;
 
-constexpr std::string_view kPassphrase = "correct horse";
+inline constexpr std::string_view kPassphrase = "correct horse";
 
-crypto::Key key(const SecureBuffer &b)
+inline crypto::Key key(const SecureBuffer &b)
 {
     return b.span().first<crypto::kKeySize>();
 }
 
-Bytes bytesOf(std::string_view s)
+inline Bytes bytesOf(std::string_view s)
 {
     return { s.begin(), s.end() };
 }
@@ -50,6 +50,10 @@ struct Seen
     std::string requester, requesterName, starter, starterName, reported;
     AskKind kind = AskKind::Secret;
     std::string title, description, prompt, ok, cancel;
+    // SshSign: the account, the confirmed host name, the fingerprint, the key; whether the PIN is asked and
+    // "until lock" offered (tries above).
+    std::string user, host, fingerprint, key;
+    bool askPin = false, untilLock = false;
 };
 struct Scripted
 {
@@ -57,17 +61,22 @@ struct Scripted
     std::string pin;
     std::optional<Consent> consent;
 };
-Scripted pin(std::string_view p)
+inline Scripted pin(std::string_view p)
 {
     return { false, std::string(p), std::nullopt };
 }
-Scripted cancel()
+inline Scripted cancel()
 {
     return { true, {}, std::nullopt };
 }
-Scripted consent(Consent c)
+inline Scripted consent(Consent c)
 {
     return { false, {}, c };
+}
+// An SshSign answer: the choice, and the PIN when the prompt asks for it.
+inline Scripted consent(Consent c, std::string_view pin)
+{
+    return { false, std::string(pin), c };
 }
 
 class FakeBqs
@@ -146,6 +155,17 @@ private:
                         } else if constexpr (std::is_same_v<T, ShowSecretPrompt>) {
                             s.custody = p.custody;
                             s.text = p.text;
+                        } else if constexpr (std::is_same_v<T, SshSignPrompt>) {
+                            s.exe = p.exe;
+                            s.starter = p.starter;
+                            s.starterName = p.starterName;
+                            s.user = p.user;
+                            s.host = p.host;
+                            s.fingerprint = p.fingerprint;
+                            s.key = p.key;
+                            s.askPin = p.askPin;
+                            s.tries = p.tries;
+                            s.untilLock = p.untilLock;
                         } else {
                             s.exe = p.exe;
                             s.requester = p.requester;
@@ -176,6 +196,9 @@ private:
             Result<ByteView> reply = fail(Errc::Policy);
             if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
                 reply = encodeAnswerError(out, s.type, prompt->header.id, { Errc::Policy });
+            else if (s.type == kSshSignPrompt)
+                reply = encodeAnswer(out, s.type, prompt->header.id,
+                                     SshAnswer{ next->consent.value_or(Consent::Deny), view(next->pin) });
             else if (!takesSecret(s.type))
                 reply = encodeAnswer(out, s.type, prompt->header.id, next->consent.value_or(Consent::Deny));
             else

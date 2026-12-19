@@ -21,8 +21,8 @@ add_dependencies(bsecret-test-identity bsecret-peer-helper)
 bsecret_test(bsecret-test-proto ProtoTests.cpp)
 target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 
-bsecret_test(bsecret-test-core CoreTests.cpp)
-target_link_libraries(bsecret-test-core PRIVATE bsecret_core)
+bsecret_test(bsecret-test-core CoreTests.cpp SshCoreTests.cpp)
+target_link_libraries(bsecret-test-core PRIVATE bsecret_core PkgConfig::sodium OpenSSL::Crypto)
 
 # The core's confinement, one case per restriction, in forked children; and the broker's flags.
 bsecret_test(bsecret-test-confine ConfineTests.cpp)
@@ -63,6 +63,12 @@ target_compile_definitions(bsecret-test-ask PRIVATE BSECRET_TEST_CORE="$<TARGET_
     BSECRET_TEST_SSH_KEYGEN="${BSECRET_SSH_KEYGEN}")
 add_dependencies(bsecret-test-ask bsecret-core bsecretd bsecret-askpass pinentry-bsecret)
 
+# B.Secret's SSH agent through the real programs, with no request that reaches a card.
+bsecret_test(bsecret-test-agent AgentTests.cpp)
+target_link_libraries(bsecret-test-agent PRIVATE bsecret_custody bsecret_proto PkgConfig::sodium)
+target_compile_definitions(bsecret-test-agent PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>")
+add_dependencies(bsecret-test-agent bsecret-core bsecretd)
+
 # pinentry-bsecret's Assuan session against a fake asker.
 bsecret_test(bsecret-test-pinentry PinentryTests.cpp)
 target_link_libraries(bsecret-test-pinentry PRIVATE bsecret_pinentry)
@@ -76,13 +82,18 @@ target_link_libraries(bsecret-test-vault PRIVATE bsecret_custody)
 add_library(bsecret_transcript STATIC Hex.hpp Transcript.cpp Transcript.hpp)
 target_link_libraries(bsecret_transcript PUBLIC bsecret_piv)
 
+# B.Secret's SSH agent without a process: the agent codec, SSH blobs, ssh's destination, known_hosts.
+bsecret_test(bsecret-test-ssh SshTests.cpp)
+target_link_libraries(bsecret-test-ssh PRIVATE bsecret_transcript bsecret_proto)
+target_compile_definitions(bsecret-test-ssh PRIVATE BSECRET_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/apdu")
+
 bsecret_test(bsecret-test-piv PivTests.cpp)
 target_link_libraries(bsecret-test-piv PRIVATE bsecret_transcript)
 target_compile_definitions(bsecret-test-piv PRIVATE BSECRET_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/apdu")
 
 # The live card round trip: run by hand (tools/blade-piv-live.sh), not by ctest.
 add_executable(bsecret-piv-live PivLive.cpp)
-target_link_libraries(bsecret-piv-live PRIVATE bsecret_transcript)
+target_link_libraries(bsecret-piv-live PRIVATE bsecret_transcript bsecret_proto)
 
 # The TPM custody against a fresh swtpm (with-swtpm.sh; skipped without swtpm), and the live
 # round trip on a real TPM, run by hand (bsecret-tpm-live).

@@ -18,7 +18,43 @@ void id(SpanWriter &out, const SecretId &id)
     out.bytes(id);
 }
 
+// u16 length || bytes, at most max bytes.
+void blob16(SpanWriter &out, ByteView b, size_t max)
+{
+    if (b.size() > max || b.size() > 0xffff)
+        return out.fail();
+    out.u16(static_cast<uint16_t>(b.size()));
+    out.bytes(b);
+}
+ByteView blob16(Reader &in, size_t max)
+{
+    const uint16_t n = in.u16();
+    if (n > max)
+        in.fail();
+    return in.bytes(n);
+}
+
 void body(SpanWriter &, const StatusRequest &) { }
+void body(SpanWriter &, const SshIdentitiesRequest &) { }
+void body(SpanWriter &out, const SshSignRequest &r)
+{
+    if (r.sessionId.size() > kMaxSshSessionId || r.knownHosts.size() > kMaxKnownHosts)
+        return out.fail();
+    blob16(out, r.key, kMaxSshBlob);
+    blob16(out, r.data, kMaxSshData);
+    out.u32(r.flags);
+    blob16(out, r.hostKey, kMaxSshBlob);
+    out.u8(static_cast<uint8_t>(r.sessionId.size()));
+    out.bytes(r.sessionId);
+    blob16(out, r.bindSignature, kMaxSshBlob);
+    wire::str8(out, r.destination);
+    out.u8(static_cast<uint8_t>(r.knownHosts.size()));
+    for (std::string_view field : r.knownHosts) {
+        if (field.size() > kMaxKnownHostsField)
+            return out.fail();
+        wire::str16(out, field);
+    }
+}
 void body(SpanWriter &, const LockRequest &) { }
 void body(SpanWriter &, const UnlockRequest &) { }
 void body(SpanWriter &out, const AskRequest &r)
@@ -117,6 +153,30 @@ Result<Request> readRequest(Op op, Reader &in)
         return LockRequest{};
     case Op::Unlock:
         return UnlockRequest{};
+    case Op::SshIdentities:
+        return SshIdentitiesRequest{};
+    case Op::SshSign: {
+        SshSignRequest r;
+        r.key = blob16(in, kMaxSshBlob);
+        r.data = blob16(in, kMaxSshData);
+        r.flags = in.u32();
+        r.hostKey = blob16(in, kMaxSshBlob);
+        const uint8_t sessionId = in.u8();
+        if (sessionId > kMaxSshSessionId)
+            in.fail();
+        r.sessionId = in.bytes(sessionId);
+        r.bindSignature = blob16(in, kMaxSshBlob);
+        r.destination = wire::str8(in);
+        const uint8_t count = in.u8();
+        if (count > kMaxKnownHosts)
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            r.knownHosts.push_back(wire::str16(in));
+            if (r.knownHosts.back().size() > kMaxKnownHostsField)
+                in.fail();
+        }
+        return r;
+    }
     case Op::Ask: {
         AskRequest r;
         const uint8_t kind = in.u8();
@@ -255,6 +315,10 @@ bool answers(Op op, const ReplyBody &body)
         return std::holds_alternative<ItemReply>(body);
     case Op::Ask:
         return std::holds_alternative<AskReply>(body);
+    case Op::SshIdentities:
+        return std::holds_alternative<SshIdentitiesReply>(body);
+    case Op::SshSign:
+        return std::holds_alternative<SshSignReply>(body);
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
@@ -302,6 +366,16 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                            out.u8(static_cast<uint8_t>(r.value.size()));
                            out.bytes(r.value);
                        },
+                       [&](const SshIdentitiesReply &r) {
+                           if (r.keys.size() > kMaxSshKeys)
+                               return out.fail();
+                           out.u8(static_cast<uint8_t>(r.keys.size()));
+                           for (const SshKey &k : r.keys) {
+                               blob16(out, k.blob, kMaxSshBlob);
+                               wire::str8(out, k.comment);
+                           }
+                       },
+                       [&](const SshSignReply &r) { blob16(out, r.signature, kMaxSshBlob); },
                },
                body);
 }
@@ -356,6 +430,21 @@ ReplyBody readReplyBody(Op op, Reader &in)
             in.fail();
         return AskReply{ yes == 1, value };
     }
+    case Op::SshIdentities: {
+        SshIdentitiesReply r;
+        const uint8_t count = in.u8();
+        if (count > kMaxSshKeys)
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            SshKey k;
+            k.blob = blob16(in, kMaxSshBlob);
+            k.comment = wire::str8(in);
+            r.keys.push_back(k);
+        }
+        return r;
+    }
+    case Op::SshSign:
+        return SshSignReply{ blob16(in, kMaxSshBlob) };
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
@@ -369,13 +458,13 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Ask);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::SshSign);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Ask));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::SshSign));
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Lock) - 1, Request>, LockRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Enrol) - 1, Request>, EnrolRequest>);

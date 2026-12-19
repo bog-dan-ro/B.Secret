@@ -129,12 +129,9 @@ bool retiredSlot(uint8_t slot)
     return slot >= vault::kFirstRetiredSlot && slot <= vault::kLastRetiredSlot;
 }
 
-} // namespace
-
-Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot)
+// GET METADATA of any slot; the public entry points decide which slots may be asked for.
+Result<SlotKey> readKey(ApduTransport &card, uint8_t slot)
 {
-    if (!retiredSlot(slot))
-        return fail(Errc::Policy);
     uint8_t metadata[512];
     auto reply = inSession(card, false, [&]() -> Result<Reply> {
         if (auto selected = select(card); !selected)
@@ -157,6 +154,80 @@ Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot)
     if (!crypto::p384Valid(key.point))
         return fail(Errc::Malformed);
     return key;
+}
+
+// VERIFY with pin (padded to 8 bytes with FF) inside an open session; the reply SW as an error.
+Result<void> verifyPin(ApduTransport &card, ByteView pin)
+{
+    auto verify = secureArena().allocate(5 + kPinMax);
+    auto response = secureArena().allocate(16);
+    if (!verify || !response)
+        return fail(Errc::ArenaFull);
+    const uint8_t header[] = { 0x00, 0x20, 0x00, kPinRef, kPinMax };
+    std::ranges::copy(header, verify->data());
+    std::fill_n(verify->data() + 5, kPinMax, uint8_t{ 0xFF });
+    std::ranges::copy(pin, verify->data() + 5);
+    auto verified = exchange(card, verify->span(), response->span());
+    if (!verified)
+        return std::unexpected(verified.error());
+    if (verified->sw == kBlocked || verified->sw == 0x63C0)
+        return fail(Errc::PinBlocked);
+    if ((verified->sw & 0xFFF0) == 0x63C0)
+        return fail(Errc::PinRefused, verified->sw & 0x0F);
+    if (verified->sw != kOk)
+        return fail(Errc::CardStatus, verified->sw);
+    return {};
+}
+
+} // namespace
+
+Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot)
+{
+    if (!retiredSlot(slot))
+        return fail(Errc::Policy);
+    return readKey(card, slot);
+}
+
+Result<SlotKey> readAuthKey(ApduTransport &card)
+{
+    return readKey(card, kAuthSlot);
+}
+
+Result<Bytes> signAuth(ApduTransport &card, ByteView pin, int triesShown, std::span<const uint8_t, kSha384Size> digest)
+{
+    if (pin.size() < 6 || pin.size() > kPinMax)
+        return fail(Errc::Malformed);
+    // 00 87 14 9A Lc { 7C L { 82 00 (response placeholder) 81 30 <digest> } } Le
+    constexpr uint8_t kInner = 2 + 2 + kSha384Size; // 52: short BER lengths throughout
+    Writer ga;
+    for (uint8_t b :
+         { uint8_t{ 0x00 }, uint8_t{ 0x87 }, vault::kAlgP384, kAuthSlot, uint8_t{ 2 + kInner }, uint8_t{ 0x7C }, kInner,
+           uint8_t{ 0x82 }, uint8_t{ 0x00 }, uint8_t{ 0x81 }, uint8_t{ kSha384Size } })
+        ga.u8(b);
+    ga.bytes(digest);
+    ga.u8(0x00);
+    uint8_t response[256];
+    return inSession(card, true, [&]() -> Result<Bytes> {
+        if (auto selected = select(card); !selected)
+            return std::unexpected(selected.error());
+        auto tries = emptyVerify(card);
+        if (!tries)
+            return std::unexpected(tries.error());
+        if (*tries != triesShown)
+            return fail(Errc::Policy, *tries);
+        if (auto verified = verifyPin(card, pin); !verified)
+            return std::unexpected(verified.error());
+        auto answer = exchange(card, ga.data(), response);
+        if (!answer)
+            return std::unexpected(answer.error());
+        if (answer->sw != kOk)
+            return fail(Errc::CardStatus, answer->sw);
+        const auto dynamic = findTlv(ByteView(response, answer->length), 0x7C);
+        const auto signature = dynamic ? findTlv(*dynamic, 0x82) : std::nullopt;
+        if (!signature || signature->empty() || signature->size() > 2 + 2 * (2 + 1 + kSha384Size))
+            return fail(Errc::Malformed); // an ECDSA P-384 DER signature is at most 104 bytes
+        return Bytes(signature->begin(), signature->end());
+    });
 }
 
 Result<int> pinTries(ApduTransport &card)

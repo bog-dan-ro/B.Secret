@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <string>
 #include <sys/types.h>
+#include <vector>
 
 namespace bsecret::identity {
 
@@ -47,6 +48,11 @@ struct Ancestor
 // kept only if the child's ppid is unchanged afterwards (a parent that had died would have left the child
 // reparented). NotFound when the parent is pid 1 or outside our pid namespace.
 Result<Ancestor> parentOf(int pidfd);
+
+// The peer's arguments as /proc/<pid>/cmdline has them — what the process left there, so only as good as the
+// executable is (the SSH agent reads ssh's destination, handoff 05 B). At most limit bytes; checked
+// against the pidfd like the exe.
+Result<std::vector<std::string>> commandLine(const PeerIdentity &peer, size_t limit = 16 * 1024);
 
 // The owner id the vault binds secrets to: "exe:" followed by the executable's path. Errc::Policy for
 // an executable that no longer exists under its path (deleted or replaced: " (deleted)", which also

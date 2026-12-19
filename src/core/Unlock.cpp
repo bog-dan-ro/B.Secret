@@ -6,6 +6,8 @@
 #include "custody/Recovery.hpp"
 #include "custody/piv/Piv.hpp"
 #include "proto/Native.hpp"
+
+#include <algorithm>
 #ifdef BSECRET_HAVE_TPM
 #  include "custody/tpm/Tpm.hpp"
 #endif
@@ -89,7 +91,7 @@ void logUnlock(uint16_t type, const Error &e)
 
 } // namespace
 
-Result<SecureBuffer> unlockMaster(const vault::Outer &outer, Prompter &prompter, const Custodies &custodies)
+Result<Opened> unlockMaster(const vault::Outer &outer, Prompter &prompter, const Custodies &custodies)
 {
     for (const vault::Recipient &r : outer.recipients) {
         if (!usable(r, custodies))
@@ -116,10 +118,18 @@ Result<SecureBuffer> unlockMaster(const vault::Outer &outer, Prompter &prompter,
                 break;
             }
             auto master = unwrap(r, unlock.pin, tries, outer.header.id, custodies);
+            Opened opened;
+            if (master && r.type == vault::kTypePivP384) {
+                if (auto pin = secureArena().allocate(unlock.pin.size())) {
+                    std::ranges::copy(unlock.pin, pin->data());
+                    opened.cardPin = std::move(*pin);
+                }
+            }
             prompter.wipe();
             if (master) {
                 logUnlock(r.type, "ok");
-                return master;
+                opened.master = std::move(*master);
+                return opened;
             }
             logUnlock(r.type, master.error());
             if (!retry(r, master.error().code))

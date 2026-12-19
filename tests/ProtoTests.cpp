@@ -250,7 +250,7 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     longer.push_back(0);
     CHECK_FALSE(decodeRequest(longer));
     Bytes unknown = label;
-    unknown[0] = 14;
+    unknown[0] = 16;
     CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
 
     // Replies: Item answers with one item, Update and Unlock with nothing.
@@ -581,4 +581,125 @@ TEST_CASE("Enrolment prompts and their answers; an answer must fit its prompt")
     CHECK_FALSE(encodeAnswer(buffer(), kNewSecretPrompt, 1, Consent::AllowOnce)); // a secret is due
     CHECK_FALSE(encodeAnswer(buffer(), kShowSecretPrompt, 1, UnlockAnswer{})); // a yes/no is due
     CHECK_FALSE(encodeAnswer(buffer(), kStateNote, 1, Consent::AllowOnce));
+}
+
+TEST_CASE("SSH agent ops (the broker's agent socket): bytes, round trips, bounds")
+{
+    SshSignRequest sign;
+    sign.key = view("k");
+    sign.data = view("d");
+    sign.flags = 2;
+    sign.hostKey = view("h");
+    sign.sessionId = view("s");
+    sign.bindSignature = view("g");
+    sign.destination = "x";
+    sign.knownHosts = { "n" };
+    const Bytes bytes = encoded(encodeRequest(buffer(), 1, sign));
+    CHECK(bytes == hex("0f00 0000 01000000 0100 6b 0100 64 02000000 0100 68 01 73 0100 67 01 78 01 0100 6e"));
+    checkTruncations(bytes, decodeRequest);
+    const auto back = std::get<SshSignRequest>(roundTrip(sign));
+    CHECK(text(back.key) == "k");
+    CHECK(back.flags == 2);
+    CHECK(back.destination == "x");
+    REQUIRE(back.knownHosts.size() == 1);
+    CHECK(back.knownHosts[0] == "n");
+    CHECK(encoded(encodeRequest(buffer(), 1, SshIdentitiesRequest{})) == hex("0e00 0000 01000000"));
+    CHECK(std::holds_alternative<SshIdentitiesRequest>(roundTrip(SshIdentitiesRequest{})));
+
+    // Every bound, on both sides.
+    const Bytes big(kMaxSshBlob + 1, 'x'), bigData(kMaxSshData + 1, 'x'), bigId(kMaxSshSessionId + 1, 'x');
+    const std::string bigField(kMaxKnownHostsField + 1, 'x');
+    for (int which = 0; which < 6; ++which) {
+        SshSignRequest r = sign;
+        if (which == 0)
+            r.key = big;
+        else if (which == 1)
+            r.data = bigData;
+        else if (which == 2)
+            r.hostKey = big;
+        else if (which == 3)
+            r.sessionId = bigId;
+        else if (which == 4)
+            r.knownHosts = std::vector<std::string_view>(kMaxKnownHosts + 1, "n");
+        else
+            r.knownHosts = { bigField };
+        CHECK_FALSE(encodeRequest(buffer(), 1, r));
+    }
+    SshSignRequest most = sign; // requests are views: the bytes live here
+    const Bytes mostKey(kMaxSshBlob, 'k'), mostData(kMaxSshData, 'd'), mostId(kMaxSshSessionId, 's');
+    most.key = mostKey;
+    most.data = mostData;
+    most.sessionId = mostId;
+    most.knownHosts = std::vector<std::string_view>(kMaxKnownHosts, std::string_view(bigField).substr(1));
+    roundTrip(most);
+    Bytes overCount = bytes; // the known_hosts count, raised over the limit
+    overCount[overCount.size() - 4] = kMaxKnownHosts + 1;
+    CHECK_FALSE(decodeRequest(overCount));
+
+    // Replies.
+    const Bytes blob = hex("00000013 65636473612d736861322d6e69737470333834");
+    SshIdentitiesReply keys{ { { blob, "PIV AUTH" } } };
+    const ByteView keyBytes = keep(encoded(encodeReply(buffer(), Op::SshIdentities, 2, keys)));
+    auto decodedKeys = decodeReply(keyBytes);
+    REQUIRE(decodedKeys);
+    const auto &got = std::get<SshIdentitiesReply>(decodedKeys->body);
+    REQUIRE(got.keys.size() == 1);
+    CHECK(copy(got.keys[0].blob) == blob);
+    CHECK(got.keys[0].comment == "PIV AUTH");
+    CHECK(encodeReply(buffer(), Op::SshIdentities, 2, SshIdentitiesReply{}));
+    CHECK_FALSE(encodeReply(buffer(), Op::SshIdentities, 2,
+                            SshIdentitiesReply{ std::vector<SshKey>(kMaxSshKeys + 1, { blob, "x" }) }));
+    const ByteView sigBytes = keep(encoded(encodeReply(buffer(), Op::SshSign, 3, SshSignReply{ view("sig") })));
+    auto decodedSig = decodeReply(sigBytes);
+    REQUIRE(decodedSig);
+    CHECK(text(std::get<SshSignReply>(decodedSig->body).signature) == "sig");
+    CHECK_FALSE(encodeReply(buffer(), Op::SshSign, 3, SshSignReply{ big }));
+    CHECK_FALSE(encodeReply(buffer(), Op::SshSign, 3, EmptyReply{})); // the body must be the op's
+}
+
+TEST_CASE("SSH sign prompt and its answer: consent and PIN, bounds")
+{
+    const SshSignPrompt p{ "/usr/bin/ssh", "/usr/bin/bash", "bash", "bogdan", "blade",
+                           "SHA256:abc",   "PIV AUTH",      true,   4,        true };
+    const ByteView bytes = keep(encoded(encodePrompt(buffer(), 5, p)));
+    auto decoded = decodePrompt(bytes);
+    REQUIRE(decoded);
+    CHECK(decoded->header.type == kSshSignPrompt);
+    const auto &q = std::get<SshSignPrompt>(decoded->prompt);
+    CHECK(q.exe == "/usr/bin/ssh");
+    CHECK(q.starterName == "bash");
+    CHECK(q.user == "bogdan");
+    CHECK(q.host == "blade");
+    CHECK(q.fingerprint == "SHA256:abc");
+    CHECK(q.key == "PIV AUTH");
+    CHECK(q.askPin);
+    CHECK(q.tries == 4);
+    CHECK(q.untilLock);
+    checkTruncations(copy(bytes), decodePrompt);
+    SshSignPrompt noFingerprint = p;
+    noFingerprint.fingerprint = "";
+    CHECK_FALSE(encodePrompt(buffer(), 5, noFingerprint));
+    SshSignPrompt badTries = p;
+    badTries.tries = -2;
+    CHECK_FALSE(encodePrompt(buffer(), 5, badTries));
+    CHECK_FALSE(takesSecret(kSshSignPrompt));
+
+    const ByteView answer = keep(
+            encoded(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowUntilLock, view("123456") })));
+    auto a = decodeAnswer(answer);
+    REQUIRE(a);
+    const auto &ssh = std::get<SshAnswer>(a->answer);
+    CHECK(ssh.consent == Consent::AllowUntilLock);
+    CHECK(text(ssh.pin) == "123456");
+    CHECK(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowOnce, {} })); // the PIN kept
+    CHECK_FALSE(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::Deny, view("123456") }));
+    CHECK_FALSE(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowOnce, Bytes(kMaxPin + 1, '1') }));
+    CHECK_FALSE(encodeAnswer(buffer(), kSshSignPrompt, 5, Consent::AllowOnce)); // the answer must fit the prompt
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 5, SshAnswer{ Consent::AllowOnce, {} }));
+    Bytes denyWithPin = encoded(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowOnce, view("1") }));
+    denyWithPin[kHeaderSize + 5] = 0; // the consent byte after the status: Deny, still with a PIN
+    CHECK_FALSE(decodeAnswer(denyWithPin));
+    auto refused = decodeAnswer(keep(encoded(encodeAnswerError(buffer(), kSshSignPrompt, 5, { Errc::Policy }))));
+    REQUIRE(refused);
+    CHECK(std::get<SshAnswer>(refused->answer).consent == Consent::Deny);
 }

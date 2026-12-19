@@ -106,8 +106,10 @@ void Core::lock()
 {
     const bool wasUnlocked = !locked();
     m_master.reset();
+    m_cardPin.reset();
     m_vault = {};
     m_grants.clear();
+    m_sshGrants.clear();
     if (wasUnlocked)
         m_prompter->note(true);
 }
@@ -215,6 +217,10 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
         return status(h);
     if (const auto *a = std::get_if<proto::AskRequest>(&request))
         return ask(peer, h, *a);
+    if (std::holds_alternative<proto::SshIdentitiesRequest>(request))
+        return sshIdentities(h);
+    if (const auto *s = std::get_if<proto::SshSignRequest>(&request))
+        return sshSign(peer, h, *s);
     if (std::holds_alternative<proto::LockRequest>(request)) {
         lock();
         return proto::encodeReply(m_reply.span(), proto::Op::Lock, h.id, proto::EmptyReply{});
@@ -251,13 +257,14 @@ Result<void> Core::unlock()
     auto outer = vault::readOuter(*file);
     if (!outer)
         return std::unexpected(outer.error());
-    auto master = unlockMaster(*outer, *m_prompter, m_custodies);
-    if (!master)
-        return std::unexpected(master.error());
-    auto opened = vault::openVault(*file, master->span().first<crypto::kKeySize>());
+    auto unlocked = unlockMaster(*outer, *m_prompter, m_custodies);
+    if (!unlocked)
+        return std::unexpected(unlocked.error());
+    auto opened = vault::openVault(*file, unlocked->master.span().first<crypto::kKeySize>());
     if (!opened)
         return std::unexpected(opened.error());
-    m_master = std::move(*master);
+    m_master = std::move(unlocked->master);
+    m_cardPin = std::move(unlocked->cardPin);
     m_vault = std::move(*opened);
     m_prompter->note(false);
     return {};

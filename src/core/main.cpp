@@ -60,8 +60,8 @@ std::string vaultDir()
 std::vector<std::string> brokerEnvironment()
 {
     static constexpr const char *kKeep[] = {
-        "HOME=", "XDG_RUNTIME_DIR=", "XDG_DATA_HOME=", "XDG_STATE_HOME=", "DBUS_SESSION_BUS_ADDRESS=", "LANG=",
-        "LC_",   "BSECRET_AUDIT="
+        "HOME=", "XDG_RUNTIME_DIR=", "XDG_DATA_HOME=",    "XDG_STATE_HOME=", "DBUS_SESSION_BUS_ADDRESS=", "LANG=",
+        "LC_",   "BSECRET_AUDIT=",   "BSECRET_SSH_AGENT="
     };
     std::vector<std::string> env;
     for (char **e = environ; *e; ++e) {

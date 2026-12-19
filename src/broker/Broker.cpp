@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Broker.hpp"
 
+#include "Agent.hpp"
 #include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
 #include "identity/Identity.hpp"
@@ -65,7 +66,7 @@ Result<Fd> listenOn(const std::string &runtimeDir, std::string &path)
 
 } // namespace
 
-Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runtimeDir)
+Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runtimeDir, bool sshAgent)
 {
     std::unique_ptr<Broker> b(new Broker);
     b->m_rx.resize(proto::kMaxCoreMessage);
@@ -92,11 +93,18 @@ Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runti
     b->m_coreSource.reset(coreSource);
     Broker *self = b.get();
     b->m_secrets = SecretService::start(e, [self](ByteView forward) { self->toCore(forward); });
+    if (sshAgent) {
+        auto agent = Agent::start(e, runtimeDir + "/bsecret", [self](ByteView forward) { self->toCore(forward); });
+        if (!agent)
+            return std::unexpected(agent.error());
+        b->m_agent = std::move(*agent);
+    }
     return b;
 }
 
 Broker::~Broker()
 {
+    m_agent.reset();
     m_clients.clear();
     if (!m_path.empty())
         unlink(m_path.c_str());
@@ -160,7 +168,7 @@ void Broker::accept()
         auto c = std::make_unique<Client>();
         c->broker = this;
         c->id = m_next++;
-        if (m_next & SecretService::kConnBit) // the D-Bus calls' numbers
+        if (m_next >= Agent::kConnBit) // the agent's and the D-Bus calls' numbers
             m_next = 1;
         c->exe = peer->exe;
         c->pid = static_cast<uint32_t>(peer->pid);
@@ -199,6 +207,10 @@ void Broker::read(Client &c)
     const ByteView message(m_rx.data(), static_cast<size_t>(n));
     auto request = proto::decodeRequest(message);
     std::optional<Error> answer = request ? c.refused : std::optional<Error>(request.error());
+    if (request && !answer
+        && (std::holds_alternative<proto::SshIdentitiesRequest>(request->request)
+            || std::holds_alternative<proto::SshSignRequest>(request->request)))
+        answer = Error{ Errc::Policy }; // the agent socket's operations: their fields are the broker's word
     if (answer) {
         Reader in(message);
         const auto header = proto::wire::readHeader(in);
@@ -289,6 +301,9 @@ void Broker::fromCore()
         if (back->conn & SecretService::kConnBit) {
             if (m_secrets)
                 m_secrets->back(back->conn, back->message);
+        } else if (back->conn & Agent::kConnBit) {
+            if (m_agent)
+                m_agent->back(back->conn, back->message);
         } else if (const auto it = m_clients.find(back->conn); it != m_clients.end()) {
             Client &c = *it->second;
             reply(c, back->message);

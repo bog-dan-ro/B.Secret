@@ -61,6 +61,11 @@ private:
     Result<ByteView> item(const proto::Peer &peer, const proto::Header &h, const proto::ItemRequest &r);
     Result<ByteView> ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r);
     Result<ByteView> update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r);
+    // B.Secret's SSH agent (Ssh.cpp): the card's key, a signature after consent. Need no vault.
+    Result<ByteView> sshIdentities(const proto::Header &h);
+    Result<ByteView> sshSign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r);
+    Result<ByteView> sign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r,
+                          std::string &target);
 
     std::string m_dir;
     Fd m_lock;
@@ -71,6 +76,10 @@ private:
     SecureBuffer m_master; // empty while locked
     vault::Vault m_vault; // the decrypted index (metadata only) while unlocked
     std::set<std::pair<Bytes, proto::SecretId>> m_grants; // consent "until lock"
+    // The card PIN while the vault is unlocked (from a card unlock, or typed for a signature then), else
+    // empty; and the SSH "until lock" grants, per program (owner) and host key.
+    SecureBuffer m_cardPin;
+    std::set<std::pair<Bytes, Bytes>> m_sshGrants;
     // For the request's audit line: the id a Store made, the consent decision of a Get.
     std::optional<proto::SecretId> m_storedId;
     const char *m_decision = nullptr;

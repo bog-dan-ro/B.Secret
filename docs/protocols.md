@@ -47,6 +47,8 @@ caller's own entries only.
 | 11 Update | `id`, `mask u8` (1 label, 2 attributes, 4 value; at least one, no other bit), then only the fields the mask names, in this order: label `str16`, `attributes`, content type `str8` + value `blob32` (≤ 60 KiB) | — |
 | 12 Unlock | — | — |
 | 13 Ask | kind `u8` (1 secret, 2 new secret, 3 visible text, 4 confirm, 5 message), title `str8`, description `str16` (≤ 4096), prompt `str8`, ok label `str8`, cancel label `str8`, reported `str8` | `u8` 1 = yes / ok, 0 = cancelled or no; answer `u8` length (0…255) ‖ bytes (empty with a 0, and for confirm and message) |
+| 14 SshIdentities | — | `u8` count (≤ 8) × (key blob `u16` length ‖ bytes (≤ 2048), comment `str8`) |
+| 15 SshSign | key blob, data (≤ 8192), flags `u32`, host key (all blobs `u16` length ‖ bytes, ≤ 2048), session id `u8` length ‖ bytes (≤ 64), bind signature blob, destination `str8`, `u8` count (≤ 8) × known_hosts field `str16` (≤ 1024) | the SSH signature blob, `u16` length ‖ bytes (≤ 2048) |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -72,6 +74,11 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   who started that one) above the text, and the answer goes back; nothing is stored. It needs no vault and
   no unlock. All its text is the program's, untrusted; `reported` is what the requester says about its own
   client (gpg-agent's `owner`), shown as such.
+- `SshIdentities` and `SshSign` are B.Secret's SSH agent ([ssh-agent.md](ssh-agent.md)): the broker makes
+  them from its agent socket, with the session-bind it keeps per connection, known_hosts' name for the
+  destination on ssh's command line and the host-name fields of the known_hosts lines that carry the bound
+  host key. The broker refuses both from a native client (`Policy`): their fields are its word. Neither
+  needs a vault.
 
 ## 2. Broker ↔ core — the socketpair on `bsecretd`'s fd 3
 
@@ -104,6 +111,7 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | `0x0204` NewSecret | custody `u16` (3 TPM → a PIN, 4 → a passphrase) | as Unlock: cancelled, or the secret (1…64 bytes). B.QS asks for it twice and sends it once |
 | `0x0205` ShowSecret | custody `u16`, text `str8` (the recovery key) | `u8` as Consent: 0 = not written down (enrolment stops), else written down |
 | `0x0206` Ask | asking helper's exe `str16`, requester exe `str16` (empty: not identifiable), requester name `str8`, starter exe `str16`, starter name `str8`, reported `str8`, kind `u8`, title `str8`, description `str16` (≤ 4096), prompt `str8`, ok `str8`, cancel `str8` | as Unlock, with 0…255 bytes: cancelled / no, or 1 followed by the answer (`u8` length ‖ bytes; empty for confirm and message). A new secret is asked twice and sent once |
+| `0x0207` SshSign | exe `str16` (ssh), starter exe `str16` (empty: not identifiable), starter name `str8`, user `str8`, host `str8` (empty: not confirmed by known_hosts), fingerprint `str8` (never empty), key label `str8`, ask PIN `u8` (0/1), tries `i16` (−1 = unknown), until lock `u8` (0/1: whether "allow until lock" may be offered) | `u8` as Consent, then the PIN: `u8` length (0…64) ‖ bytes — empty with a deny, and when the PIN was not asked |
 
 B.QS draws `Ask` apart from B.Secret's own prompts: the requester and its starter above the program's
 text, and never the session's mark (handoff 05, A8). B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the

@@ -4,12 +4,14 @@
 // object's TSS blobs, without a TPM) and three secrets, written with the
 // fuzzer's fixed master; and an index plaintext. Into PROTO_DIR: one message of each kind for
 // bsecret-fuzz-proto. Into PIV_DIR, if given: the card responses of TRANSCRIPT (a recorded session,
-// tests/apdu/), each as u16 big-endian length || bytes, for bsecret-fuzz-piv.
+// tests/apdu/), each as u16 big-endian length || bytes, for bsecret-fuzz-piv. Into PINENTRY_DIR: gpg-agent's
+// conversations, for bsecret-fuzz-pinentry. Into SSH_DIR: one input per parser of bsecret-fuzz-ssh.
 #include "custody/Passphrase.hpp"
 #include "custody/Recovery.hpp"
 #include "proto/CoreChannel.hpp"
 #include "proto/Native.hpp"
 #include "proto/Prompt.hpp"
+#include "proto/SshAgent.hpp"
 #include "vault/Vault.hpp"
 
 #include <algorithm>
@@ -119,6 +121,25 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodeAnswer(buf, kNewSecretPrompt, 5, UnlockAnswer{ false, view("passphrase") }));
     ok &= add(encodeAnswer(buf, kShowSecretPrompt, 6, Consent::AllowOnce));
     ok &= add(encodeAnswerError(buf, kUnlockPrompt, 2, { Errc::Policy }));
+    {
+        SshSignRequest sign;
+        const Bytes key(136, 'k'), data(323, 'd'), host(51, 'h'), sid(32, 's'), sig(83, 'g');
+        sign.key = key;
+        sign.data = data;
+        sign.hostKey = host;
+        sign.sessionId = sid;
+        sign.bindSignature = sig;
+        sign.destination = "[127.0.0.1]:2222";
+        sign.knownHosts = { "|1|c2FsdA==|aGFzaA==", "blade,192.168.0.25" };
+        ok &= add(encodeRequest(buf, 1, sign));
+        ok &= add(encodeRequest(buf, 1, SshIdentitiesRequest{}));
+        ok &= add(encodeReply(buf, Op::SshIdentities, 1, SshIdentitiesReply{ { { key, "PIV AUTH" } } }));
+        ok &= add(encodeReply(buf, Op::SshSign, 1, SshSignReply{ sig }));
+        ok &= add(encodePrompt(buf, 8,
+                               SshSignPrompt{ "/usr/bin/ssh", "/usr/bin/bash", "bash", "bogdan", "blade", "SHA256:abc",
+                                              "PIV AUTH", true, 5, true }));
+        ok &= add(encodeAnswer(buf, kSshSignPrompt, 8, SshAnswer{ Consent::AllowUntilLock, view("123456") }));
+    }
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;
@@ -151,6 +172,69 @@ bool pinentrySeeds(const std::string &dir)
     return true;
 }
 
+// One input per parser of FuzzSsh.cpp: its selector byte, then what ssh 10.6 sends or keeps.
+bool sshSeeds(const std::string &dir)
+{
+    auto u32 = [](Bytes &b, uint32_t v) {
+        for (int shift : { 24, 16, 8, 0 })
+            b.push_back(static_cast<uint8_t>(v >> shift));
+    };
+    auto str = [&](Bytes &b, ByteView s) {
+        u32(b, static_cast<uint32_t>(s.size()));
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    Bytes hostKey, hostSig, key, data, bind{ 0, 27 }, sign{ 0, 13 };
+    str(hostKey, view("ssh-ed25519"));
+    str(hostKey, Bytes(32, 1));
+    str(hostSig, view("ssh-ed25519"));
+    str(hostSig, Bytes(64, 2));
+    key = proto::ssh::p384KeyBlob(Bytes(97, 4));
+    str(data, Bytes(32, 3));
+    data.push_back(50);
+    str(data, view("bogdan"));
+    str(data, view("ssh-connection"));
+    str(data, view("publickey-hostbound-v00@openssh.com"));
+    data.push_back(1);
+    str(data, view("ecdsa-sha2-nistp384"));
+    str(data, key);
+    str(data, hostKey);
+    str(bind, view("session-bind@openssh.com"));
+    str(bind, hostKey);
+    str(bind, Bytes(32, 3));
+    str(bind, hostSig);
+    bind.push_back(0);
+    str(sign, key);
+    str(sign, data);
+    u32(sign, 0);
+    auto prefixed = [](uint8_t selector, ByteView b) {
+        Bytes out{ selector };
+        out.insert(out.end(), b.begin(), b.end());
+        return out;
+    };
+    using namespace std::string_literals;
+    const std::string argv = "-o\0HostName=%h.example\0-p\0002222\0u@Blade\0ls\0-p\0003"s; // NULs between
+    const std::string knownHosts =
+            "|1|c2FsdA==|aGFzaA== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\n"
+            "@cert-authority *.x ssh-ed25519 AAAA\nplain,10.0.0.1 ssh-rsa AAAAB3Nza\n";
+    const Bytes seeds[] = {
+        Bytes{ 0, 11 },
+        bind,
+        sign,
+        prefixed(1, hostKey),
+        prefixed(2, hostSig),
+        prefixed(3, data),
+        prefixed(4, Bytes{ 0x30, 0x08, 0x02, 0x02, 0x00, 0x80, 0x02, 0x02, 0x00, 0x01 }),
+        prefixed(5, view("Zm9vYmFy")),
+        prefixed(6, view(argv)),
+        prefixed(7, view(knownHosts)),
+    };
+    for (size_t i = 0; i < std::size(seeds); ++i) {
+        if (!save(dir + "/seed-" + std::to_string(i), seeds[i]))
+            return false;
+    }
+    return true;
+}
+
 // The "< hex" lines of a transcript, framed as FuzzPiv.cpp reads them.
 bool pivSeed(const std::string &dir, const std::string &transcript)
 {
@@ -172,16 +256,18 @@ bool pivSeed(const std::string &dir, const std::string &transcript)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 && argc != 5 && argc != 6) {
-        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR [PIV_DIR TRANSCRIPT [PINENTRY_DIR]]\n", argv[0]);
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7) {
+        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR [PIV_DIR TRANSCRIPT [PINENTRY_DIR [SSH_DIR]]]\n", argv[0]);
         return 2;
     }
-    if (argc == 6 && !pinentrySeeds(argv[5]))
+    if (argc >= 6 && !pinentrySeeds(argv[5]))
+        return 1;
+    if (argc == 7 && !sshSeeds(argv[6]))
         return 1;
     const std::string dir = argv[1];
     if (!protoSeeds(argv[2]))
         return 1;
-    if (argc == 5 && !pivSeed(argv[3], argv[4]))
+    if (argc >= 5 && !pivSeed(argv[3], argv[4]))
         return 1;
     auto master = secureArena().allocate(kMasterSize);
     auto kek = secureArena().allocate(crypto::kKeySize);

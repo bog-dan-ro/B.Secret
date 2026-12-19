@@ -19,6 +19,7 @@ constexpr uint16_t kConfirmEnrolPrompt = 0x0203;
 constexpr uint16_t kNewSecretPrompt = 0x0204;
 constexpr uint16_t kShowSecretPrompt = 0x0205;
 constexpr uint16_t kAskPrompt = 0x0206;
+constexpr uint16_t kSshSignPrompt = 0x0207;
 constexpr size_t kMaxPin = 64;
 constexpr int16_t kTriesUnknown = -1;
 
@@ -76,8 +77,25 @@ struct AskPrompt
     std::string_view ok; // u8 length
     std::string_view cancel; // u8 length
 };
+// A signature for ssh (handoff 05, B): "ssh, started by bash, wants to log in as user to host with the key
+// ‘PIV AUTH’". host is known_hosts' name for the host, shown only when known_hosts confirms that the host ssh
+// was told to reach has the key the server proved it holds; else empty, and B.QS shows the fingerprint.
+// With askPin B.QS also asks for the card PIN (B.Secret does not hold it). Answered with an SshAnswer.
+struct SshSignPrompt
+{
+    std::string_view exe; // u16 length: who asks (ssh)
+    std::string_view starter; // u16 length: its parent's executable; empty: not identifiable
+    std::string_view starterName; // u8 length
+    std::string_view user; // u8 length: the account, from what ssh asks to sign
+    std::string_view host; // u8 length: empty when not confirmed
+    std::string_view fingerprint; // u8 length: the host key's, always
+    std::string_view key; // u8 length: the key's label
+    bool askPin = false;
+    int16_t tries = kTriesUnknown; // with askPin: the PIN tries left
+    bool untilLock = false; // whether Consent::AllowUntilLock may be offered (only while the vault is unlocked)
+};
 using Prompt = std::variant<UnlockPrompt, ConsentPrompt, StateNote, ConfirmEnrolPrompt, NewSecretPrompt,
-                            ShowSecretPrompt, AskPrompt>;
+                            ShowSecretPrompt, AskPrompt, SshSignPrompt>;
 
 uint16_t typeOf(const Prompt &prompt);
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt);
@@ -101,9 +119,15 @@ enum class Consent : uint8_t {
     AllowOnce = 1,
     AllowUntilLock = 2,
 };
-using Answer = std::variant<UnlockAnswer, Consent>;
+// An SshSign prompt's: the choice, and the PIN when the prompt asked for it (never with Deny).
+struct SshAnswer
+{
+    Consent consent = Consent::Deny;
+    ByteView pin; // u8 length <= kMaxPin; received into the SecureArena
+};
+using Answer = std::variant<UnlockAnswer, Consent, SshAnswer>;
 
-// Whether a prompt is answered with a secret (UnlockAnswer) rather than a Consent.
+// Whether a prompt is answered with a secret (UnlockAnswer) rather than a Consent (or an SshAnswer).
 bool takesSecret(uint16_t promptType);
 Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint32_t id, const Answer &answer);
 Result<ByteView> encodeAnswerError(std::span<uint8_t> out, uint16_t promptType, uint32_t id, Error error);

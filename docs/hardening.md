@@ -109,6 +109,10 @@ landlocked child that parses everything.
 A client that made itself non-dumpable (`ssh-agent`, `gpg-agent` do) hides its `exe` and `maps` from
 every process of the user without `CAP_SYS_PTRACE`: the broker cannot identify it and refuses it.
 
+With the SSH agent on ([ssh-agent.md](ssh-agent.md)) the broker also reads, for an `ssh` client, its
+`/proc/<pid>/cmdline` (checked against the pidfd like the exe) and the user's and the system's known_hosts
+files. It still holds no key and verifies nothing: the core checks the session-bind and the names.
+
 ### A worker
 
 There is none: nothing needs one. When one is added, the rule above holds: spawn it before the core
@@ -134,8 +138,9 @@ as `\xHH`, so an executable's path cannot forge a field or a line:
 | `unlock` | `custody` (card, tpm, passphrase, recovery), `result` (`ok`, `cancelled`, `pin-refused` with the tries left as `detail`, `pin-blocked`, other errors) — one line per attempt |
 | `store`, `get`, `delete`, `hmac`, `derive`, `update` | `exe` (the owner), `id`, `decision` for `get` (`once`, `until-lock`, `granted` by an earlier "until lock", `denied`), `result` (`ok`, `not-found`, …) |
 | `enrol` | `exe`, `custodies`, `result` |
+| `ssh-sign` | `exe` (the program that connected to the agent socket), `starter`, `user`, `host` (the confirmed name, else the host key's fingerprint), `decision` (as `get`), `result` |
 | `lock` | `exe`, `reason`, `result` |
-| `refused` | `reason`: `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner` |
+| `refused` | `reason`: `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner`; on the agent socket also `agent-forwarding`, `session-bind` (a second one), with `socket=ssh-agent` for the identity reasons |
 | `bus-name-taken` | `name`, `owner` (the program that holds `org.freedesktop.secrets`) |
 
 Never logged: values, PINs, passphrases, recovery keys, labels, attributes, collection names, message
