@@ -13,6 +13,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sys/socket.h>
@@ -54,6 +55,8 @@ struct Seen
     // "until lock" offered (tries above).
     std::string user, host, fingerprint, key;
     bool askPin = false, untilLock = false;
+    bool always = false; // Consent: "always for this program" offered
+    uint64_t inode = 0; // Launch: the process asked about
 };
 struct Scripted
 {
@@ -120,6 +123,13 @@ public:
         std::lock_guard lock(m_mutex);
         m_seen.clear();
     }
+    // As B.QS records a process it started from a system entry: Launch(inode) answers program. A Launch query
+    // takes no scripted answer.
+    void launched(uint64_t inode, std::string program)
+    {
+        std::lock_guard lock(m_mutex);
+        m_launches[inode] = std::move(program);
+    }
 
 private:
     void loop()
@@ -144,6 +154,11 @@ private:
                         } else if constexpr (std::is_same_v<T, ConsentPrompt>) {
                             s.exe = p.exe;
                             s.label = p.label;
+                            s.always = p.always;
+                        } else if constexpr (std::is_same_v<T, LaunchQuery>) {
+                            s.inode = p.inode;
+                        } else if constexpr (std::is_same_v<T, ConfirmSsoPrompt>) {
+                            s.exe = p.exe;
                         } else if constexpr (std::is_same_v<T, StateNote>) {
                             s.locked = p.locked;
                         } else if constexpr (std::is_same_v<T, ConfirmEnrolPrompt>) {
@@ -183,10 +198,13 @@ private:
                     },
                     prompt->prompt);
             std::optional<Scripted> next;
+            std::string program;
             {
                 std::lock_guard lock(m_mutex);
                 m_seen.push_back(s);
-                if (s.type != kStateNote && !m_script.empty()) {
+                if (const auto it = m_launches.find(s.inode); s.type == kLaunchQuery && it != m_launches.end())
+                    program = it->second;
+                if (s.type != kStateNote && s.type != kLaunchQuery && !m_script.empty()) {
                     next = m_script.front();
                     m_script.pop_front();
                 }
@@ -194,7 +212,9 @@ private:
             if (s.type == kStateNote)
                 continue;
             Result<ByteView> reply = fail(Errc::Policy);
-            if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
+            if (s.type == kLaunchQuery)
+                reply = encodeAnswer(out, s.type, prompt->header.id, LaunchAnswer{ program });
+            else if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
                 reply = encodeAnswerError(out, s.type, prompt->header.id, { Errc::Policy });
             else if (s.type == kSshSignPrompt)
                 reply = encodeAnswer(out, s.type, prompt->header.id,
@@ -212,6 +232,7 @@ private:
     std::mutex m_mutex;
     std::deque<Scripted> m_script;
     std::vector<Seen> m_seen;
+    std::map<uint64_t, std::string> m_launches;
     std::thread m_thread;
 };
 

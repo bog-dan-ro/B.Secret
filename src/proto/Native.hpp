@@ -42,6 +42,8 @@ enum class Op : uint16_t {
     // native client (the broker refuses them there: their fields are the broker's word).
     SshIdentities = 14,
     SshSign = 15,
+    // Single sign-on on or off (handoff 05, SSO4): on asks B.QS to confirm, off does not.
+    Sso = 16,
 };
 constexpr size_t kMaxSshBlob = 2048; // a key, host key or signature blob
 constexpr size_t kMaxSshData = 8192; // what ssh asks to sign
@@ -154,9 +156,13 @@ struct SshSignRequest
     std::string_view destination; // u8 length
     std::vector<std::string_view> knownHosts; // u8 count <= kMaxKnownHosts, each u16 length <= kMaxKnownHostsField
 };
+struct SsoRequest
+{
+    bool on = false;
+};
 using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
                              DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest,
-                             AskRequest, SshIdentitiesRequest, SshSignRequest>;
+                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -167,11 +173,12 @@ struct DecodedRequest
 };
 Result<DecodedRequest> decodeRequest(ByteView message);
 
-// Reply bodies, one per operation (Delete, Lock, Enrol, Update and Unlock have none).
+// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock and Sso have none).
 struct StatusReply
 {
     bool locked = true;
     std::vector<uint16_t> custodies; // recipient types the vault can be opened with
+    bool sso = false; // single sign-on is on (while locked: as the vault's header says, not yet authenticated)
 };
 struct StoreReply
 {

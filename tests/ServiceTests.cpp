@@ -246,3 +246,52 @@ TEST_CASE("Closing the prompt channel ends the core and the broker; the socket g
     CHECK(waitFor([&] { return access(s.socketPath().c_str(), F_OK) != 0; }));
     CHECK_FALSE(s.receive(c)); // the broker closed the connection
 }
+
+TEST_CASE("Single sign-on on the native socket: the broker checks each Get; this test is no system program")
+{
+    char path[] = "/tmp/bsecret-audit-XXXXXX";
+    const Fd log(mkstemp(path));
+    REQUIRE(log);
+    unlink(path);
+    const Fd saved(dup(2));
+    REQUIRE(dup2(log.get(), 2) == 2);
+    std::string id;
+    {
+        Service s;
+        // Before the core first opens the vault: SSO on, and this test's entry marked "always".
+        vault::Vault v = s.vault->reopen();
+        v.sso = true;
+        vault::Entry e;
+        e.owner = bytesOf("exe:" + selfExe());
+        e.label = "marked";
+        e.policy = vault::kPolicyAlways;
+        auto stored = vault::putSecret(v, key(s.vault->master), std::move(e), view("v"));
+        REQUIRE(stored);
+        id = audit::hex(*stored);
+        auto bytes = vault::writeVault(v, key(s.vault->master));
+        REQUIRE(bytes);
+        REQUIRE(vault::writeVaultFile(s.vault->dir, *bytes));
+
+        const Fd c = s.connect();
+        s.bqs->answer({ pin(s.vault->recoveryText), consent(Consent::AllowOnce) });
+        auto r = s.call(c, GetRequest{ *stored });
+        REQUIRE_FALSE(r.status);
+        const auto seen = s.bqs->seen(3);
+        REQUIRE_FALSE(seen.empty());
+        CHECK(seen.back().type == kConsentPrompt); // no Launch query: the broker's check failed first
+        CHECK_FALSE(seen.back().always);
+        for (const Seen &x : seen)
+            CHECK(x.type != kLaunchQuery);
+        CHECK(s.stop() == 0);
+    }
+    REQUIRE(dup2(saved.get(), 2) == 2);
+    REQUIRE(lseek(log.get(), 0, SEEK_SET) == 0);
+    std::string lines;
+    char buf[4096];
+    for (ssize_t n; (n = read(log.get(), buf, sizeof buf)) > 0;)
+        lines.append(buf, static_cast<size_t>(n));
+    INFO(lines);
+    // This test's binary lives where its user (or root) can write: "mapping", whatever Yama says.
+    CHECK(lines.find("bsecret-core: audit: get exe=" + selfExe() + " id=" + id + " decision=once sso=mapping result=ok")
+          != std::string::npos);
+}

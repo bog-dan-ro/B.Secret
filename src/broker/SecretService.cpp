@@ -5,6 +5,7 @@
 
 #include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
+#include "identity/Clean.hpp"
 #include "identity/Identity.hpp"
 #include "proto/CoreChannel.hpp"
 
@@ -49,6 +50,8 @@ struct SecretService::Call
     std::string exe;
     uint32_t pid = 0, uid = 0;
     uint64_t cgroupId = 0;
+    uint64_t inode = 0;
+    identity::Clean sso = identity::Clean::NotChecked; // checked for GetSecret(s) only (docs/sso.md)
     // The call's arguments, owned: the native requests point into them.
     std::vector<proto::SecretId> ids;
     size_t at = 0; // GetSecrets: the item being released
@@ -435,6 +438,9 @@ void SecretService::identified(Call &c, sd_bus_message *credentials)
     c.pid = static_cast<uint32_t>(peer->pid);
     c.uid = peer->uid;
     c.cgroupId = peer->cgroupId;
+    c.inode = peer->inode;
+    if (c.kind == Kind::GetSecret || c.kind == Kind::GetSecrets)
+        c.sso = identity::cleanCheck(peer->pidfd.get(), peer->pid);
     c.credentials.reset();
     step(c);
 }
@@ -480,7 +486,7 @@ void SecretService::send(Call &c, const proto::Request &request)
     auto message = proto::encodeRequest(m_request, 1, request);
     if (!message)
         return fail(c, message.error());
-    const proto::Peer peer{ c.owner, c.exe, c.pid, c.uid, c.cgroupId };
+    const proto::Peer peer{ c.owner, c.exe, c.pid, c.uid, c.cgroupId, {}, {}, c.inode, c.sso };
     auto forward = proto::encodeForward(m_forward, { c.conn, peer, *message });
     if (forward)
         m_toCore(*forward);

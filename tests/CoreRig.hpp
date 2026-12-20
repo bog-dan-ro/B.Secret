@@ -18,6 +18,8 @@ struct Who
     std::string owner, exe;
     uint32_t uid = geteuid();
     Ancestor parent{}, grandparent{}; // as the broker found them (views into static strings)
+    uint64_t inode = 0; // the pidfd inode the broker found
+    identity::Clean sso = identity::Clean::NotChecked; // the broker's single sign-on check
 };
 const Who kA{ "exe:/usr/bin/a", "/usr/bin/a" };
 const Who kB{ "exe:/usr/bin/b", "/usr/bin/b" };
@@ -52,8 +54,9 @@ struct Rig
         auto message = encodeRequest(req, 1, request);
         REQUIRE(message);
         const Bytes owner = bytesOf(who.owner);
-        auto forward =
-                encodeForward(fwd, { 9, { owner, who.exe, 1234, who.uid, 0, who.parent, who.grandparent }, *message });
+        auto forward = encodeForward(
+                fwd,
+                { 9, { owner, who.exe, 1234, who.uid, 0, who.parent, who.grandparent, who.inode, who.sso }, *message });
         REQUIRE(forward);
         auto back = core->handleForward(*forward);
         REQUIRE(back);

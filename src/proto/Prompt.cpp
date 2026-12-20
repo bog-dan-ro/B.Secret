@@ -6,7 +6,8 @@ namespace bsecret::proto {
 namespace {
 
 constexpr uint16_t kTypes[] = { kUnlockPrompt,    kConsentPrompt,    kStateNote, kConfirmEnrolPrompt,
-                                kNewSecretPrompt, kShowSecretPrompt, kAskPrompt, kSshSignPrompt };
+                                kNewSecretPrompt, kShowSecretPrompt, kAskPrompt, kSshSignPrompt,
+                                kLaunchQuery,     kConfirmSsoPrompt };
 static_assert(std::size(kTypes) == std::variant_size_v<Prompt>);
 
 constexpr size_t kMaxItems = 16;
@@ -14,7 +15,8 @@ constexpr size_t kMaxItems = 16;
 bool answerable(uint16_t type)
 {
     return type == kUnlockPrompt || type == kConsentPrompt || type == kConfirmEnrolPrompt || type == kNewSecretPrompt
-            || type == kShowSecretPrompt || type == kAskPrompt || type == kSshSignPrompt;
+            || type == kShowSecretPrompt || type == kAskPrompt || type == kSshSignPrompt || type == kLaunchQuery
+            || type == kConfirmSsoPrompt;
 }
 
 // The Answer alternative a prompt type is answered with.
@@ -22,7 +24,15 @@ size_t answerIndex(uint16_t type)
 {
     if (type == kSshSignPrompt)
         return 2;
+    if (type == kLaunchQuery)
+        return 3;
     return takesSecret(type) ? 0 : 1;
+}
+
+// The highest Consent a prompt type takes: "always" only where the Consent prompt can offer it.
+Consent maxConsent(uint16_t type)
+{
+    return type == kConsentPrompt ? Consent::AllowAlways : Consent::AllowUntilLock;
 }
 
 // An answer's byte bounds by prompt type: an Ask's answer may be empty (a confirmation, an empty text).
@@ -48,6 +58,15 @@ void body(SpanWriter &out, const ConsentPrompt &p)
     wire::str16(out, p.exe);
     wire::str16(out, p.label);
     out.u8(p.op);
+    out.u8(p.always ? 1 : 0);
+}
+void body(SpanWriter &out, const LaunchQuery &q)
+{
+    out.u64(q.inode);
+}
+void body(SpanWriter &out, const ConfirmSsoPrompt &p)
+{
+    wire::str16(out, p.exe);
 }
 void body(SpanWriter &out, const StateNote &n)
 {
@@ -125,8 +144,16 @@ Result<Prompt> readPrompt(uint16_t type, Reader &in)
         p.exe = wire::str16(in);
         p.label = wire::str16(in);
         p.op = in.u8();
+        const uint8_t always = in.u8();
+        p.always = always == 1;
+        if (always > 1)
+            in.fail();
         return p;
     }
+    case kLaunchQuery:
+        return LaunchQuery{ in.u64() };
+    case kConfirmSsoPrompt:
+        return ConfirmSsoPrompt{ wire::str16(in) };
     case kStateNote: {
         const uint8_t locked = in.u8();
         if (locked > 1)
@@ -252,6 +279,10 @@ Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint3
             w.u8(static_cast<uint8_t>(unlock->pin.size()));
             w.bytes(unlock->pin);
         }
+    } else if (const auto *launch = std::get_if<LaunchAnswer>(&answer)) {
+        if (launch->program.size() > kMaxProgram)
+            return fail(Errc::Malformed);
+        wire::str16(w, launch->program);
     } else if (const auto *ssh = std::get_if<SshAnswer>(&answer)) {
         if (ssh->consent > Consent::AllowUntilLock || ssh->pin.size() > kMaxPin
             || (ssh->consent == Consent::Deny && !ssh->pin.empty()))
@@ -261,7 +292,7 @@ Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint3
         w.bytes(ssh->pin);
     } else {
         const Consent consent = std::get<Consent>(answer);
-        if (consent > Consent::AllowUntilLock)
+        if (consent > maxConsent(promptType))
             return fail(Errc::Malformed);
         w.u8(static_cast<uint8_t>(consent));
     }
@@ -298,7 +329,14 @@ Result<DecodedAnswer> decodeAnswer(ByteView message)
         d.answer = Consent::Deny;
     else if (answerIndex(type) == 2)
         d.answer = SshAnswer{};
-    if (!*status) {
+    else if (answerIndex(type) == 3)
+        d.answer = LaunchAnswer{};
+    if (!*status && answerIndex(type) == 3) {
+        const std::string_view program = wire::str16(in);
+        if (program.size() > kMaxProgram)
+            in.fail();
+        d.answer = LaunchAnswer{ program };
+    } else if (!*status) {
         const uint8_t a = in.u8();
         if (answerIndex(type) == 2) {
             SshAnswer s;
@@ -321,7 +359,7 @@ Result<DecodedAnswer> decodeAnswer(ByteView message)
             }
             d.answer = u;
         } else {
-            if (a > static_cast<uint8_t>(Consent::AllowUntilLock))
+            if (a > static_cast<uint8_t>(maxConsent(type)))
                 in.fail();
             d.answer = static_cast<Consent>(a);
         }

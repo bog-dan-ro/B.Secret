@@ -63,7 +63,7 @@ TEST_CASE("bsecret enrol creates the vault through B.QS; bsecret status reports 
     CHECK(seen[2].type == kNewSecretPrompt);
 
     r = cli(s, a, { "status" });
-    CHECK(r.out == "unlocked\ncustodies: recovery passphrase\n");
+    CHECK(r.out == "unlocked\ncustodies: recovery passphrase\nsingle sign-on: off\n");
     r = cli(s, a, { "enrol", "--recovery" });
     CHECK(r.status == 1); // a vault exists
     CHECK(r.err == "bsecret: refused by policy\n");

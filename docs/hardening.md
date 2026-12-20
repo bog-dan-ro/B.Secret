@@ -97,7 +97,7 @@ at any time.
 `no_new_privs` and MDWE only, after its socket and bus connection. It is **not landlocked**: Landlock
 refuses a confined process any access to `/proc/<pid>/exe` and `/proc/<pid>/maps` of a process outside
 its domain — whatever the domain handles, a TCP-only domain too — and those reads are how the broker
-identifies its clients (and what the per-program single sign-on proposal needs as well). `PIDFD_GET_INFO`
+identifies its clients (and what single sign-on checks, [sso.md](sso.md)). `PIDFD_GET_INFO`
 has no executable. A namespace without Landlock would protect nothing: the broker would still be one
 `connect()` away from the user bus. So a compromised broker can still claim any client's identity
 ([protocols.md](protocols.md) §2).
@@ -112,6 +112,11 @@ every process of the user without `CAP_SYS_PTRACE`: the broker cannot identify i
 With the SSH agent on ([ssh-agent.md](ssh-agent.md)) the broker also reads, for an `ssh` client, its
 `/proc/<pid>/cmdline` (checked against the pidfd like the exe) and the user's and the system's known_hosts
 files. It still holds no key and verifies nothing: the core checks the session-bind and the names.
+
+At each release request (`Get`, `GetSecret(s)`) the broker makes the single sign-on check
+([sso.md](sso.md)): the client's `/proc/<pid>/status` (`TracerPid`) and `maps`, checked against the pidfd like
+the exe, `stat` and `faccessat` of every file the client has mapped executable and of each directory above
+it, and `/proc/sys/kernel/yama/ptrace_scope`. 6–15 ms per request on the blade for a desktop program.
 
 ### A worker
 
@@ -136,7 +141,8 @@ as `\xHH`, so an executable's path cannot forge a field or a line:
 |---|---|
 | `start` | `applied`, `missing` (what confinement did; the broker's `nnp,mdwe`), or `result`, `detail` when it failed |
 | `unlock` | `custody` (card, tpm, passphrase, recovery), `result` (`ok`, `cancelled`, `pin-refused` with the tries left as `detail`, `pin-blocked`, other errors) — one line per attempt |
-| `store`, `get`, `delete`, `hmac`, `derive`, `update` | `exe` (the owner), `id`, `decision` for `get` (`once`, `until-lock`, `granted` by an earlier "until lock", `denied`), `result` (`ok`, `not-found`, …) |
+| `store`, `get`, `delete`, `hmac`, `derive`, `update` | `exe` (the owner), `id`, `decision` for `get` (`once`, `until-lock`, `granted` by an earlier "until lock", `denied`; single sign-on: `always` when the user chose it, `sso` for a silent release), `sso` on a `get` of a marked entry that single sign-on did not release while on (`mapping`, `traced`, `yama`, `unreadable`, `not-checked`, `launch`: [sso.md](sso.md)), `result` (`ok`, `not-found`, …) |
+| `sso` | `exe`, `state` (`on`, `off`), `result` |
 | `enrol` | `exe`, `custodies`, `result` |
 | `ssh-sign` | `exe` (the program that connected to the agent socket), `starter`, `user`, `host` (the confirmed name, else the host key's fingerprint), `decision` (as `get`), `result` |
 | `lock` | `exe`, `reason`, `result` |

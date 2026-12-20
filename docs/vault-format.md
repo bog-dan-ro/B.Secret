@@ -25,7 +25,7 @@ the FileMAC → decrypt and parse the index. Records are decrypted one at a time
 | 0 | 8 | magic `"BSECRET\0"` | |
 | 8 | 2 | version = 1 | else unsupported |
 | 10 | 2 | suite = 1 (HKDF-SHA256, XChaCha20-Poly1305, BLAKE2b-256) | else unsupported |
-| 12 | 4 | flags = 0 | any bit set: unsupported |
+| 12 | 4 | flags: bit 0 = single sign-on on ([sso.md](sso.md)) | any other bit set: unsupported |
 | 16 | 16 | vault id (random, fixed for the vault's life) | |
 | 32 | 8 | epoch (+1 on every write) | no external check in v1 (see below) |
 | 40 | 2 | n_recipients | 1…16 |
@@ -101,7 +101,7 @@ DK         = 32 random bytes per secret
 | content type | u8 length ‖ UTF-8 |
 | created, modified | u64 seconds since the epoch |
 | record version | u64: the vault epoch at which the value was last written |
-| policy | u32 (tier and consent rule; defined by the core) |
+| policy | u32, defined by the core: bit 0 = "always for this program" (single sign-on, [sso.md](sso.md)) |
 | wrapped DK | nonce[24] ‖ XChaCha20-Poly1305(K_owner(o), DK, AAD = vault_id ‖ owner(o) ‖ secret id) [48] |
 | payload offset | u64, into the payload area |
 | payload length | u32: 24 + 16 + a multiple of 64, at least 104, at most 24 + 16 + (1 MiB + 64) |

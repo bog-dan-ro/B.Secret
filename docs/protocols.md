@@ -34,7 +34,7 @@ caller's own entries only.
 
 | Type | Request body | Reply fields |
 |---|---|---|
-| 1 Status | — | `locked u8` (0/1), custodies: `u8` count × `u16` recipient type |
+| 1 Status | — | `locked u8` (0/1), custodies: `u8` count × `u16` recipient type, `sso u8` (0/1: single sign-on on; while locked as the header says, not yet authenticated) |
 | 2 Store | `replace u8` (0/1), collection `str8`, label `str16`, `attributes`, content type `str8`, value `blob32` (≤ 60 KiB) | `id` |
 | 3 Search | collection `str8` (empty = all), `attributes` (all must match) | `u16` count × item: `id`, collection `str8`, label `str16`, `attributes`, content type `str8`, created `u64`, modified `u64` |
 | 4 Get | `id` | value `blob32` (≤ 60 KiB) |
@@ -49,13 +49,14 @@ caller's own entries only.
 | 13 Ask | kind `u8` (1 secret, 2 new secret, 3 visible text, 4 confirm, 5 message), title `str8`, description `str16` (≤ 4096), prompt `str8`, ok label `str8`, cancel label `str8`, reported `str8` | `u8` 1 = yes / ok, 0 = cancelled or no; answer `u8` length (0…255) ‖ bytes (empty with a 0, and for confirm and message) |
 | 14 SshIdentities | — | `u8` count (≤ 8) × (key blob `u16` length ‖ bytes (≤ 2048), comment `str8`) |
 | 15 SshSign | key blob, data (≤ 8192), flags `u32`, host key (all blobs `u16` length ‖ bytes, ≤ 2048), session id `u8` length ‖ bytes (≤ 64), bind signature blob, destination `str8`, `u8` count (≤ 8) × known_hosts field `str16` (≤ 1024) | the SSH signature blob, `u16` length ‖ bytes (≤ 2048) |
+| 16 Sso | `on u8` (0/1) | — |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
 - `Store` with `replace` = 1 overwrites the caller's entry with the same collection and attributes;
   with 0 it always adds an entry.
-- `Get` is a raw release: the core asks for consent per the entry's policy (always, for unconfined
-  programs). `Hmac` and `Derive` are Tier 0: the value never leaves the core.
+- `Get` is a raw release: the core asks for consent, unless single sign-on releases it ([sso.md](sso.md)).
+  `Hmac` and `Derive` are Tier 0: the value never leaves the core.
 - `Enrol` creates the vault, only when there is none (`Policy` otherwise), with the recipients in the
   order given (the order the core later tries them in). A duplicate custody or slot is `Malformed`; a
   custody this machine lacks (no card reader, no TPM) `Unsupported`, and so is a card slot that does
@@ -79,12 +80,14 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   destination on ssh's command line and the host-name fields of the known_hosts lines that carry the bound
   host key. The broker refuses both from a native client (`Policy`): their fields are its word. Neither
   needs a vault.
+- `Sso` turns single sign-on on (after B.QS's `ConfirmSso` prompt; a no answers `Policy`) or off (no prompt)
+  ([sso.md](sso.md)). It writes the vault, so a locked vault is unlocked first.
 
 ## 2. Broker ↔ core — the socketpair on `bsecretd`'s fd 3
 
 | Type | Direction | Header `id` | Body |
 |---|---|---|---|
-| `0x0100` Forward | broker → core | connection number | owner (`u8` length 1…255 ‖ bytes), exe `str16` (1…4096 bytes), pid `u32`, uid `u32`, cgroup id `u64`, parent: exe `str16` (0…4096) + name `str8` (0…64), grandparent: the same, then the client's message verbatim (the rest of the packet, 1 byte … 64 KiB) |
+| `0x0100` Forward | broker → core | connection number | owner (`u8` length 1…255 ‖ bytes), exe `str16` (1…4096 bytes), pid `u32`, uid `u32`, cgroup id `u64`, pidfd inode `u64`, single sign-on check `u8` (0 clean, 1 not checked, 2 mapping, 3 traced, 4 yama, 5 unreadable), parent: exe `str16` (0…4096) + name `str8` (0…64), grandparent: the same, then the client's message verbatim (the rest of the packet, 1 byte … 64 KiB) |
 | `0x0101` Back | core → broker | connection number | the native reply verbatim (the rest of the packet) |
 
 The core decodes the forwarded client message again with the same codec and re-checks what it can:
@@ -98,6 +101,11 @@ a recycled pid; the same one level up. An empty exe means not identifiable — n
 non-dumpable process, whose exe no other process of the user may read (`ssh-agent`, `gpg-agent`); the name
 is the process's comm, which it chooses itself. Only `Ask` uses them.
 
+The pidfd inode names the client process for the boot (pidfs, 64-bit): it is what B.QS's launch records are
+keyed by. The single sign-on check is made by the broker at each `Get` (native) and `GetSecret(s)` (Secret
+Service), not at connect; every other request carries "not checked" ([sso.md](sso.md)). Both are as good as
+the rest of the broker's word.
+
 ## 3. Prompt channel — the socketpair on `bsecret-core`'s fd 3, from B.QS
 
 The core asks, B.QS draws the prompt and answers. PINs and consent answers travel only here.
@@ -105,14 +113,20 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | Type | Core → B.QS body | B.QS reply fields (after the status) |
 |---|---|---|
 | `0x0200` Unlock | custody `u16` (recipient type), label `str8`, tries `i16` (−1 = unknown) | `u8` 0 = cancelled, or 1 followed by the PIN: `u8` length (1…64) ‖ bytes |
-| `0x0201` Consent | exe `str16`, label `str16`, operation `u8` (a native type) | `u8`: 0 deny, 1 allow once, 2 allow until lock |
+| `0x0201` Consent | exe `str16`, label `str16`, operation `u8` (a native type), always `u8` (0/1: whether "always for this program" may be offered) | `u8`: 0 deny, 1 allow once, 2 allow until lock, 3 always for this program (only when offered) |
 | `0x0202` State | `locked u8` (0/1) | none: a notification (header `id` 0) |
 | `0x0203` ConfirmEnrol | exe `str16`, `u8` count (1…16) × (custody `u16`, label `str8`) | `u8` as Consent: 0 no, else yes |
 | `0x0204` NewSecret | custody `u16` (3 TPM → a PIN, 4 → a passphrase) | as Unlock: cancelled, or the secret (1…64 bytes). B.QS asks for it twice and sends it once |
 | `0x0205` ShowSecret | custody `u16`, text `str8` (the recovery key) | `u8` as Consent: 0 = not written down (enrolment stops), else written down |
 | `0x0206` Ask | asking helper's exe `str16`, requester exe `str16` (empty: not identifiable), requester name `str8`, starter exe `str16`, starter name `str8`, reported `str8`, kind `u8`, title `str8`, description `str16` (≤ 4096), prompt `str8`, ok `str8`, cancel `str8` | as Unlock, with 0…255 bytes: cancelled / no, or 1 followed by the answer (`u8` length ‖ bytes; empty for confirm and message). A new secret is asked twice and sent once |
 | `0x0207` SshSign | exe `str16` (ssh), starter exe `str16` (empty: not identifiable), starter name `str8`, user `str8`, host `str8` (empty: not confirmed by known_hosts), fingerprint `str8` (never empty), key label `str8`, ask PIN `u8` (0/1), tries `i16` (−1 = unknown), until lock `u8` (0/1: whether "allow until lock" may be offered) | `u8` as Consent, then the PIN: `u8` length (0…64) ‖ bytes — empty with a deny, and when the PIN was not asked |
+| `0x0208` Launch | pidfd inode `u64` | the program B.QS started for that process from a system entry, `str16` (≤ 4096; empty: none). Nothing is drawn ([sso.md](sso.md)) |
+| `0x0209` ConfirmSso | exe `str16` | `u8` as Consent, up to 2: 0 = no (single sign-on stays off), else yes |
 
 B.QS draws `Ask` apart from B.Secret's own prompts: the requester and its starter above the program's
 text, and never the session's mark (handoff 05, A8). B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the
 packets of this channel into its SecureArena, so the PIN never lands in ordinary memory.
+
+`Launch` is a question, not a prompt: B.QS answers it at once from its records of what it started from
+system entries, and draws nothing. The core asks it only for a release that single sign-on could make (on,
+and the broker's check clean), and compares the answer with the requester's executable ([sso.md](sso.md)).

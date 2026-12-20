@@ -140,6 +140,22 @@ bool protoSeeds(const std::string &dir)
                                               "PIV AUTH", true, 5, true }));
         ok &= add(encodeAnswer(buf, kSshSignPrompt, 8, SshAnswer{ Consent::AllowUntilLock, view("123456") }));
     }
+    // Single sign-on: the switch, the Status flag, the peer's check, B.QS's launch record, "always".
+    ok &= add(encodeRequest(buf, 1, SsoRequest{ true }));
+    ok &= add(encodeReply(buf, Op::Sso, 1, EmptyReply{}));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 2, 5 }, true }));
+    {
+        const Bytes launched = { 'e', 'x', 'e', ':', '/', 'u', 's', 'r', '/', 'b', 'i', 'n', '/', 'b' };
+        const Bytes get = { 4, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        ok &= add(encodeForward(
+                buf, { 3, { launched, "/usr/bin/b", 10, 1000, 7, {}, {}, 0x5150, identity::Clean::Yes }, get }));
+    }
+    ok &= add(encodePrompt(buf, 9, LaunchQuery{ 0x5150 }));
+    ok &= add(encodeAnswer(buf, kLaunchQuery, 9, LaunchAnswer{ "/usr/bin/balsa" }));
+    ok &= add(encodeAnswer(buf, kLaunchQuery, 9, LaunchAnswer{}));
+    ok &= add(encodePrompt(buf, 10, ConfirmSsoPrompt{ "/usr/bin/bsecret" }));
+    ok &= add(encodePrompt(buf, 11, ConsentPrompt{ "/usr/bin/balsa", "mail", 4, true }));
+    ok &= add(encodeAnswer(buf, kConsentPrompt, 11, Consent::AllowAlways));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;

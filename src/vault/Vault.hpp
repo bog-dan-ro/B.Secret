@@ -26,6 +26,10 @@ constexpr size_t kMaxSecret = 1 << 20;
 constexpr size_t kPadBlock = 64;
 constexpr uint64_t kMaxFileBytes =
         kHeaderSize + kMaxRecipientBytes + kMaxIndexBytes + kMaxPayloadBytes + crypto::kMacSize;
+// Header flags: bit 0 = single sign-on on (handoff 05, SSO4); every other bit is unsupported.
+constexpr uint32_t kFlagSso = 1;
+// An entry's policy bits, defined by the core: bit 0 = "always for this program" (SSO1).
+constexpr uint32_t kPolicyAlways = 1;
 
 struct Header
 {
@@ -68,6 +72,7 @@ struct Vault
 {
     VaultId id{};
     uint64_t epoch = 0;
+    bool sso = false; // the header's kFlagSso
     std::vector<Recipient> recipients;
     std::vector<Entry> entries;
 };

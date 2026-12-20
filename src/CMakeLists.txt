@@ -13,7 +13,7 @@ add_library(bsecret_base STATIC
 target_include_directories(bsecret_base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Peer identity from the kernel (SO_PEERPIDFD, PIDFD_GET_INFO); libc only.
-add_library(bsecret_identity STATIC identity/Identity.cpp identity/Identity.hpp)
+add_library(bsecret_identity STATIC identity/Clean.cpp identity/Clean.hpp identity/Identity.cpp identity/Identity.hpp)
 target_link_libraries(bsecret_identity PUBLIC bsecret_base)
 
 # Frame codecs of the native, broker<->core and prompt protocols (docs/protocols.md); libc only, every
@@ -24,7 +24,7 @@ add_library(bsecret_proto STATIC
     proto/Prompt.cpp proto/Prompt.hpp
     proto/SshAgent.cpp proto/SshAgent.hpp
     proto/Wire.cpp proto/Wire.hpp)
-target_link_libraries(bsecret_proto PUBLIC bsecret_base)
+target_link_libraries(bsecret_proto PUBLIC bsecret_identity) # the broker's word on a peer: identity::Clean
 
 # The only library that may include sodium.h or openssl/*.
 add_library(bsecret_crypto STATIC

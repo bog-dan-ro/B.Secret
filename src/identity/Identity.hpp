@@ -29,6 +29,7 @@ struct PeerIdentity
     uid_t uid = 0; // effective
     gid_t gid = 0; // effective
     uint64_t cgroupId = 0; // the cgroup v2 directory's file handle (advisory: the user can move processes)
+    uint64_t inode = 0; // the pidfd's inode: names this process for the boot, never reused (pidfs, 64-bit)
     std::string exe; // as the kernel reports it, " (deleted)" suffix included
 };
 

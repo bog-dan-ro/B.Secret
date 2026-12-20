@@ -4,6 +4,7 @@
 #include "Agent.hpp"
 #include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
+#include "identity/Clean.hpp"
 #include "identity/Identity.hpp"
 #include "proto/CoreChannel.hpp"
 #include "proto/Native.hpp"
@@ -174,6 +175,7 @@ void Broker::accept()
         c->pid = static_cast<uint32_t>(peer->pid);
         c->uid = peer->uid;
         c->cgroupId = peer->cgroupId;
+        c->inode = peer->inode;
         if (auto owner = identity::ownerId(*peer)) {
             c->owner = std::move(*owner);
         } else {
@@ -188,6 +190,7 @@ void Broker::accept()
                 c->grandparentName = grandparent->name;
             }
         }
+        c->pidfd = std::move(peer->pidfd);
         sd_event_source *source = nullptr;
         if (sd_event_add_io(m_event.get(), &source, fd.get(), EPOLLIN, onClient, c.get()) < 0)
             continue;
@@ -222,13 +225,17 @@ void Broker::read(Client &c)
         if (error)
             reply(c, *error);
     } else {
-        const proto::Peer peer{ c.owner,
-                                c.exe,
-                                c.pid,
-                                c.uid,
-                                c.cgroupId,
-                                { c.parentExe, c.parentName },
-                                { c.grandparentExe, c.grandparentName } };
+        proto::Peer peer{ c.owner,
+                          c.exe,
+                          c.pid,
+                          c.uid,
+                          c.cgroupId,
+                          { c.parentExe, c.parentName },
+                          { c.grandparentExe, c.grandparentName },
+                          c.inode };
+        // Single sign-on (docs/sso.md): checked at every release, now, not at connect.
+        if (std::holds_alternative<proto::GetRequest>(request->request))
+            peer.sso = identity::cleanCheck(c.pidfd.get(), static_cast<pid_t>(c.pid));
         if (auto forward = proto::encodeForward(m_tx, { c.id, peer, message })) {
             toCore(*forward);
             sd_event_source_set_enabled(c.source.get(), SD_EVENT_OFF); // one request at a time

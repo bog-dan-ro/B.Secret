@@ -20,6 +20,10 @@ constexpr uint16_t kNewSecretPrompt = 0x0204;
 constexpr uint16_t kShowSecretPrompt = 0x0205;
 constexpr uint16_t kAskPrompt = 0x0206;
 constexpr uint16_t kSshSignPrompt = 0x0207;
+// Single sign-on (handoff 05, A3): a question B.QS answers without drawing anything, and a prompt.
+constexpr uint16_t kLaunchQuery = 0x0208;
+constexpr uint16_t kConfirmSsoPrompt = 0x0209;
+constexpr size_t kMaxProgram = 4096; // a launch record's program path
 constexpr size_t kMaxPin = 64;
 constexpr int16_t kTriesUnknown = -1;
 
@@ -34,6 +38,7 @@ struct ConsentPrompt
     std::string_view exe; // u16 length: who asks
     std::string_view label; // u16 length: for which secret
     uint8_t op = 0; // the native Op it is about
+    bool always = false; // u8: whether Consent::AllowAlways ("always for this program") may be offered
 };
 struct StateNote
 {
@@ -94,8 +99,19 @@ struct SshSignPrompt
     int16_t tries = kTriesUnknown; // with askPin: the PIN tries left
     bool untilLock = false; // whether Consent::AllowUntilLock may be offered (only while the vault is unlocked)
 };
+// Whether B.QS started the process whose pidfd has this inode from a system desktop entry: answered with a
+// LaunchAnswer, the program B.QS exec'd for it (empty: no such launch). Nothing is drawn.
+struct LaunchQuery
+{
+    uint64_t inode = 0;
+};
+// Turning single sign-on on: B.Secret's own prompt, answered with a Consent (anything but Deny = yes).
+struct ConfirmSsoPrompt
+{
+    std::string_view exe; // u16 length: who asks
+};
 using Prompt = std::variant<UnlockPrompt, ConsentPrompt, StateNote, ConfirmEnrolPrompt, NewSecretPrompt,
-                            ShowSecretPrompt, AskPrompt, SshSignPrompt>;
+                            ShowSecretPrompt, AskPrompt, SshSignPrompt, LaunchQuery, ConfirmSsoPrompt>;
 
 uint16_t typeOf(const Prompt &prompt);
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt);
@@ -107,8 +123,8 @@ struct DecodedPrompt
 Result<DecodedPrompt> decodePrompt(ByteView message);
 
 // B.QS's answers: the reply header and status, then the answer. Unlock, NewSecret and Ask take an
-// UnlockAnswer (Ask: also for a confirmation, yes = not cancelled, with no bytes); Consent, ConfirmEnrol
-// and ShowSecret a Consent (anything but Deny = yes).
+// UnlockAnswer (Ask: also for a confirmation, yes = not cancelled, with no bytes); Consent, ConfirmEnrol,
+// ShowSecret and ConfirmSso a Consent (anything but Deny = yes); SshSign an SshAnswer; Launch a LaunchAnswer.
 struct UnlockAnswer
 {
     bool cancelled = true;
@@ -118,6 +134,7 @@ enum class Consent : uint8_t {
     Deny = 0,
     AllowOnce = 1,
     AllowUntilLock = 2,
+    AllowAlways = 3, // only to a Consent prompt that offered it: release, and mark the entry (SSO1)
 };
 // An SshSign prompt's: the choice, and the PIN when the prompt asked for it (never with Deny).
 struct SshAnswer
@@ -125,7 +142,11 @@ struct SshAnswer
     Consent consent = Consent::Deny;
     ByteView pin; // u8 length <= kMaxPin; received into the SecureArena
 };
-using Answer = std::variant<UnlockAnswer, Consent, SshAnswer>;
+struct LaunchAnswer
+{
+    std::string_view program; // u16 length <= kMaxProgram; empty: B.QS did not start that process from a system entry
+};
+using Answer = std::variant<UnlockAnswer, Consent, SshAnswer, LaunchAnswer>;
 
 // Whether a prompt is answered with a secret (UnlockAnswer) rather than a Consent (or an SshAnswer).
 bool takesSecret(uint16_t promptType);

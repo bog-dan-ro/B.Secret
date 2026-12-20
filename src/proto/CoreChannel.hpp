@@ -5,6 +5,7 @@
 #pragma once
 
 #include "Wire.hpp"
+#include "identity/Clean.hpp"
 
 namespace bsecret::proto {
 
@@ -31,6 +32,8 @@ struct Peer
     uint64_t cgroupId = 0;
     Ancestor parent{}; // who started the peer: for Ask, the program asking
     Ancestor grandparent{}; // who started that one
+    uint64_t inode = 0; // the peer's pidfd inode: what B.QS's launch record is keyed by (single sign-on)
+    identity::Clean sso = identity::Clean::NotChecked; // the broker's single sign-on check, for a Get
 };
 
 struct Forward

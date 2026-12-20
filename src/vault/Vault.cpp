@@ -127,7 +127,7 @@ Result<Outer> readOuter(ByteView file)
     h.payloadBytes = in.u64();
     if (!in.ok() || !std::ranges::equal(magic, ByteView(kMagic)))
         return fail(Errc::Malformed);
-    if (h.version != kVersion || h.suite != kSuite || h.flags != 0)
+    if (h.version != kVersion || h.suite != kSuite || (h.flags & ~kFlagSso) != 0)
         return fail(Errc::Unsupported);
     if (reserved != 0 || h.recipients < 1 || h.recipients > kMaxRecipients || h.indexBytes < kMinIndexBytes)
         return fail(Errc::Malformed);
@@ -223,7 +223,7 @@ Result<Vault> openVault(ByteView file, crypto::Key master)
     auto entries = parseIndex(plain, payloads);
     if (!entries)
         return std::unexpected(entries.error());
-    return Vault{ h.id, h.epoch, std::move(outer->recipients), std::move(*entries) };
+    return Vault{ h.id, h.epoch, (h.flags & kFlagSso) != 0, std::move(outer->recipients), std::move(*entries) };
 }
 
 Result<IndexBytes> encodeIndex(const std::vector<Entry> &entries)
@@ -282,6 +282,7 @@ Result<Bytes> writeVault(Vault &vault, crypto::Key master)
     Header h;
     h.version = kVersion;
     h.suite = kSuite;
+    h.flags = vault.sso ? kFlagSso : 0;
     h.id = vault.id;
     h.epoch = vault.epoch + 1;
     h.recipients = static_cast<uint16_t>(vault.recipients.size());

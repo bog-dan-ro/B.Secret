@@ -47,6 +47,7 @@ private:
     crypto::Key master() const;
     const vault::Entry *findOwn(ByteView owner, const proto::SecretId &id) const;
     Result<void> consent(const proto::Peer &peer, const vault::Entry &entry);
+    bool launched(const proto::Peer &peer);
     void audit(proto::Op op, const proto::Peer &peer, const proto::Request &request,
                const Result<ByteView> &reply) const;
 
@@ -61,6 +62,7 @@ private:
     Result<ByteView> item(const proto::Peer &peer, const proto::Header &h, const proto::ItemRequest &r);
     Result<ByteView> ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r);
     Result<ByteView> update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r);
+    Result<ByteView> sso(const proto::Peer &peer, const proto::Header &h, const proto::SsoRequest &r);
     // B.Secret's SSH agent (Ssh.cpp): the card's key, a signature after consent. Need no vault.
     Result<ByteView> sshIdentities(const proto::Header &h);
     Result<ByteView> sshSign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r);
@@ -80,9 +82,11 @@ private:
     // empty; and the SSH "until lock" grants, per program (owner) and host key.
     SecureBuffer m_cardPin;
     std::set<std::pair<Bytes, Bytes>> m_sshGrants;
-    // For the request's audit line: the id a Store made, the consent decision of a Get.
+    // For the request's audit line: the id a Store made, the consent decision of a Get, and why single
+    // sign-on did not release a marked entry while it was on.
     std::optional<proto::SecretId> m_storedId;
     const char *m_decision = nullptr;
+    const char *m_ssoReason = nullptr;
 };
 
 } // namespace bsecret::core

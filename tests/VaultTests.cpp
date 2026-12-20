@@ -218,13 +218,37 @@ TEST_CASE("Header checks")
     CHECK(outerError(patched(file, 0, view("BSECRET!"))) == Errc::Malformed);
     CHECK(outerError(patched(file, 8, test::hex("0200"))) == Errc::Unsupported);
     CHECK(outerError(patched(file, 10, test::hex("0200"))) == Errc::Unsupported);
-    CHECK(outerError(patched(file, 12, test::hex("01000000"))) == Errc::Unsupported);
+    CHECK(outerError(patched(file, 12, test::hex("02000000"))) == Errc::Unsupported); // bit 0 is single sign-on
+    CHECK(outerError(patched(file, 12, test::hex("00000080"))) == Errc::Unsupported);
     CHECK(outerError(patched(file, 40, test::hex("0000"))) == Errc::Malformed);
     CHECK(outerError(patched(file, 40, test::hex("1100"))) == Errc::Malformed);
     CHECK(outerError(patched(file, 42, test::hex("0100"))) == Errc::Malformed);
     CHECK(outerError(patched(file, 44, test::hex("01000100"))) == Errc::TooLarge);
     CHECK(outerError(patched(file, 48, test::hex("0100000100000000"))) == Errc::TooLarge);
     CHECK(outerError(patched(file, 56, test::hex("0000000001000000"))) == Errc::TooLarge);
+}
+
+TEST_CASE("Single sign-on: header flags bit 0, authenticated; off writes 0")
+{
+    Fixture f;
+    CHECK_FALSE(f.vault.sso);
+    Bytes file = f.write();
+    CHECK(Bytes(file.begin() + 12, file.begin() + 16) == test::hex("00000000"));
+    f.vault.sso = true;
+    file = f.write();
+    CHECK(Bytes(file.begin() + 12, file.begin() + 16) == test::hex("01000000"));
+    auto outer = readOuter(file);
+    REQUIRE(outer);
+    CHECK(outer->header.flags == kFlagSso);
+    auto opened = openVault(file, key(f.master));
+    REQUIRE(opened);
+    CHECK(opened->sso);
+    // Only the core, with the master, can turn it off: the header is under the FileMAC and is the index's AAD.
+    CHECK(openVault(patched(file, 12, test::hex("00000000")), key(f.master)).error().code == Errc::AuthFailed);
+    f.vault.sso = false;
+    auto off = openVault(f.write(), key(f.master));
+    REQUIRE(off);
+    CHECK_FALSE(off->sso);
 }
 
 TEST_CASE("Recipients: unknown non-critical kept, unknown critical refused, PIV slots restricted")

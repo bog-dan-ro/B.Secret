@@ -30,6 +30,7 @@ struct Agent::Connection
     uint32_t pid = 0;
     uint32_t uid = 0;
     uint64_t cgroupId = 0;
+    uint64_t inode = 0;
     std::string parentExe, parentName, grandparentExe, grandparentName;
     std::string destination; // known_hosts' name for the host ssh's command line names; "" if none
     Bytes rx; // received, not yet handled
@@ -171,6 +172,7 @@ void Agent::accept()
         c->pid = static_cast<uint32_t>(peer->pid);
         c->uid = peer->uid;
         c->cgroupId = peer->cgroupId;
+        c->inode = peer->inode;
         if (auto owner = identity::ownerId(*peer)) {
             c->owner = std::move(*owner);
         } else {
@@ -270,7 +272,14 @@ void Agent::forward(Connection &c, uint8_t type, const proto::Request &request)
 {
     auto message = proto::encodeRequest(m_request, 1, request);
     const proto::Peer peer{
-        c.owner, c.exe, c.pid, c.uid, c.cgroupId, { c.parentExe, c.parentName }, { c.grandparentExe, c.grandparentName }
+        c.owner,
+        c.exe,
+        c.pid,
+        c.uid,
+        c.cgroupId,
+        { c.parentExe, c.parentName },
+        { c.grandparentExe, c.grandparentName },
+        c.inode // no single sign-on for signatures (SSO5): sso stays NotChecked
     };
     auto forward = message ? proto::encodeForward(m_forward, { c.conn, peer, *message })
                            : Result<ByteView>(std::unexpected(message.error()));

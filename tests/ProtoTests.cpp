@@ -250,7 +250,7 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     longer.push_back(0);
     CHECK_FALSE(decodeRequest(longer));
     Bytes unknown = label;
-    unknown[0] = 16;
+    unknown[0] = 17;
     CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
 
     // Replies: Item answers with one item, Update and Unlock with nothing.
@@ -496,11 +496,16 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, view(longPin) }));
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, {} }));
     CHECK_FALSE(encodeAnswerError(buffer(), kStateNote, 1, { Errc::Policy })); // a note has no answer
-    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 4, static_cast<Consent>(3)));
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 4, static_cast<Consent>(4)));
+    CHECK_FALSE(
+            encodeAnswer(buffer(), kConfirmEnrolPrompt, 4, Consent::AllowAlways)); // "always" is the Consent prompt's
     CHECK_FALSE(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", -2 }));
     Bytes consent = encoded(encodeAnswer(buffer(), kConsentPrompt, 4, Consent::AllowOnce));
-    consent.back() = 3;
+    consent.back() = 4;
     CHECK_FALSE(decodeAnswer(consent));
+    Bytes enrolAlways = encoded(encodeAnswer(buffer(), kConfirmEnrolPrompt, 4, Consent::AllowOnce));
+    enrolAlways.back() = 3;
+    CHECK_FALSE(decodeAnswer(enrolAlways));
     Bytes tries = encoded(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", 0 }));
     tries[tries.size() - 2] = 0xfe; // -2
     tries[tries.size() - 1] = 0xff;
@@ -702,4 +707,98 @@ TEST_CASE("SSH sign prompt and its answer: consent and PIN, bounds")
     auto refused = decodeAnswer(keep(encoded(encodeAnswerError(buffer(), kSshSignPrompt, 5, { Errc::Policy }))));
     REQUIRE(refused);
     CHECK(std::get<SshAnswer>(refused->answer).consent == Consent::Deny);
+}
+
+TEST_CASE("Single sign-on: Sso op, Status flag, the peer's inode and check, Launch, ConfirmSso, always")
+{
+    // Sso: type 16, on u8; Status ends with sso u8.
+    CHECK(encoded(encodeRequest(buffer(), 1, SsoRequest{ true })) == hex("1000 0000 01000000 01"));
+    CHECK(std::get<SsoRequest>(roundTrip(SsoRequest{ false })).on == false);
+    Bytes on = encoded(encodeRequest(buffer(), 1, SsoRequest{ true }));
+    on.back() = 2;
+    CHECK(decodeRequest(on).error().code == Errc::Malformed);
+    checkTruncations(encoded(encodeRequest(buffer(), 1, SsoRequest{ true })), decodeRequest);
+    CHECK(encoded(encodeReply(buffer(), Op::Sso, 1, EmptyReply{})) == hex("1080 0000 01000000 00 00000000"));
+    CHECK_FALSE(encodeReply(buffer(), Op::Sso, 1, StatusReply{}));
+    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ false, { 4 }, true }));
+    CHECK(status == hex("0180 0000 01000000 00 00000000 00 01 0400 01"));
+    auto s = decodeReply(status);
+    REQUIRE(s);
+    CHECK(std::get<StatusReply>(s->body).sso);
+    Bytes badStatus = status;
+    badStatus.back() = 2;
+    CHECK_FALSE(decodeReply(badStatus));
+
+    // Forward: inode u64 and the check u8 after the cgroup id.
+    const Bytes request = encoded(encodeRequest(buffer(), 5, GetRequest{ someId() }));
+    const Bytes owner = { 'e', 'x', 'e', ':', '/', 'b' };
+    Forward f{ 1, { owner, "/b", 1, 2, 3, {}, {}, 0x0102030405060708, identity::Clean::Traced }, request };
+    const Bytes wire = encoded(encodeForward(buffer(), f));
+    CHECK(copy(ByteView(wire).subspan(kHeaderSize + 1 + 6 + 2 + 2 + 4 + 4 + 8, 9)) == hex("0807060504030201 03"));
+    auto d = decodeForward(wire);
+    REQUIRE(d);
+    CHECK(d->peer.inode == 0x0102030405060708);
+    CHECK(d->peer.sso == identity::Clean::Traced);
+    CHECK(decodeForward(encoded(encodeForward(buffer(), { 1, { owner, "/b" }, request })))->peer.sso
+          == identity::Clean::NotChecked);
+    Bytes badCheck = wire;
+    badCheck[kHeaderSize + 1 + 6 + 2 + 2 + 4 + 4 + 8 + 8] = static_cast<uint8_t>(identity::kLastClean) + 1;
+    CHECK_FALSE(decodeForward(badCheck));
+    f.peer.sso = static_cast<identity::Clean>(static_cast<uint8_t>(identity::kLastClean) + 1);
+    CHECK_FALSE(encodeForward(buffer(), f));
+    for (identity::Clean c : { identity::Clean::Yes, identity::Clean::NotChecked, identity::Clean::Mapping,
+                               identity::Clean::Traced, identity::Clean::Yama, identity::Clean::Unreadable })
+        CHECK(identity::cleanName(c) != "?");
+
+    // The Consent prompt's "always" flag, and its answer 3.
+    const Bytes consent = encoded(encodePrompt(buffer(), 2, ConsentPrompt{ "/a", "l", 4, true }));
+    CHECK(consent == hex("0102 0000 02000000 0200 2f61 0100 6c 04 01"));
+    auto c = decodePrompt(consent);
+    REQUIRE(c);
+    CHECK(std::get<ConsentPrompt>(c->prompt).always);
+    Bytes badAlways = consent;
+    badAlways.back() = 2;
+    CHECK_FALSE(decodePrompt(badAlways));
+    auto a = decodeAnswer(encoded(encodeAnswer(buffer(), kConsentPrompt, 2, Consent::AllowAlways)));
+    REQUIRE(a);
+    CHECK(std::get<Consent>(a->answer) == Consent::AllowAlways);
+
+    // Launch: inode u64 -> the program, str16 (empty: none); nothing drawn.
+    const Bytes query = encoded(encodePrompt(buffer(), 9, LaunchQuery{ 0x1122 }));
+    CHECK(query == hex("0802 0000 09000000 2211000000000000"));
+    auto q = decodePrompt(query);
+    REQUIRE(q);
+    CHECK(std::get<LaunchQuery>(q->prompt).inode == 0x1122);
+    checkTruncations(query, decodePrompt);
+    const Bytes answer = encoded(encodeAnswer(buffer(), kLaunchQuery, 9, LaunchAnswer{ "/usr/bin/balsa" }));
+    Bytes expected = hex("0882 0000 09000000 00 00000000 0e00");
+    for (char ch : std::string_view("/usr/bin/balsa"))
+        expected.push_back(static_cast<uint8_t>(ch));
+    CHECK(answer == expected);
+    auto la = decodeAnswer(answer);
+    REQUIRE(la);
+    CHECK(std::get<LaunchAnswer>(la->answer).program == "/usr/bin/balsa");
+    checkTruncations(answer, decodeAnswer);
+    CHECK(std::get<LaunchAnswer>(decodeAnswer(encoded(encodeAnswer(buffer(), kLaunchQuery, 9, LaunchAnswer{})))->answer)
+                  .program.empty());
+    const std::string tooLong(kMaxProgram + 1, 'p');
+    CHECK_FALSE(encodeAnswer(buffer(), kLaunchQuery, 9, LaunchAnswer{ tooLong }));
+    Bytes longAnswer = hex("0882 0000 09000000 00 00000000 0110");
+    longAnswer.resize(longAnswer.size() + kMaxProgram + 1, 'p');
+    CHECK_FALSE(decodeAnswer(longAnswer));
+    CHECK_FALSE(encodeAnswer(buffer(), kLaunchQuery, 9, Consent::AllowOnce)); // a Launch takes a LaunchAnswer
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 9, LaunchAnswer{ "/x" }));
+    auto refused = decodeAnswer(encoded(encodeAnswerError(buffer(), kLaunchQuery, 9, { Errc::Policy })));
+    REQUIRE(refused);
+    CHECK(refused->status);
+    CHECK(std::get<LaunchAnswer>(refused->answer).program.empty());
+
+    // ConfirmSso: exe str16, answered with a Consent up to "until lock" (anything but Deny = yes).
+    const Bytes confirm = encoded(encodePrompt(buffer(), 4, ConfirmSsoPrompt{ "/usr/bin/bsecret" }));
+    auto cs = decodePrompt(confirm);
+    REQUIRE(cs);
+    CHECK(std::get<ConfirmSsoPrompt>(cs->prompt).exe == "/usr/bin/bsecret");
+    checkTruncations(confirm, decodePrompt);
+    CHECK(decodeAnswer(encoded(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowOnce))));
+    CHECK_FALSE(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowAlways));
 }

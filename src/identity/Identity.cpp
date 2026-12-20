@@ -12,6 +12,7 @@
 // has no extern "C" and no include guard: use only its struct and constants, include it once.
 #include <sys/pidfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -122,6 +123,10 @@ Result<PeerIdentity> pidfdIdentity(Fd pidfd)
     peer.uid = info.euid;
     peer.gid = info.egid;
     peer.cgroupId = info.cgroupid;
+    struct stat st;
+    if (fstat(pidfd.get(), &st) != 0)
+        return systemFail();
+    peer.inode = static_cast<uint64_t>(st.st_ino);
     auto exe = readExe(pidfd.get(), peer.pid);
     if (!exe)
         return std::unexpected(exe.error());

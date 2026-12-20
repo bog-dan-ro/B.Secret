@@ -56,6 +56,10 @@ void body(SpanWriter &out, const SshSignRequest &r)
     }
 }
 void body(SpanWriter &, const LockRequest &) { }
+void body(SpanWriter &out, const SsoRequest &r)
+{
+    out.u8(r.on ? 1 : 0);
+}
 void body(SpanWriter &, const UnlockRequest &) { }
 void body(SpanWriter &out, const AskRequest &r)
 {
@@ -155,6 +159,12 @@ Result<Request> readRequest(Op op, Reader &in)
         return UnlockRequest{};
     case Op::SshIdentities:
         return SshIdentitiesRequest{};
+    case Op::Sso: {
+        const uint8_t on = in.u8();
+        if (on > 1)
+            in.fail();
+        return SsoRequest{ on == 1 };
+    }
     case Op::SshSign: {
         SshSignRequest r;
         r.key = blob16(in, kMaxSshBlob);
@@ -324,6 +334,7 @@ bool answers(Op op, const ReplyBody &body)
     case Op::Enrol:
     case Op::Update:
     case Op::Unlock:
+    case Op::Sso:
         return std::holds_alternative<EmptyReply>(body);
     }
     return false;
@@ -339,6 +350,7 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                            out.u8(static_cast<uint8_t>(r.custodies.size()));
                            for (uint16_t type : r.custodies)
                                out.u16(type);
+                           out.u8(r.sso ? 1 : 0);
                        },
                        [&](const StoreReply &r) { id(out, r.id); },
                        [&](const SearchReply &r) {
@@ -390,7 +402,9 @@ ReplyBody readReplyBody(Op op, Reader &in)
         const uint8_t count = in.u8();
         for (uint8_t i = 0; i < count && in.ok(); ++i)
             r.custodies.push_back(in.u16());
-        if (locked > 1)
+        const uint8_t sso = in.u8();
+        r.sso = sso == 1;
+        if (locked > 1 || sso > 1)
             in.fail();
         return r;
     }
@@ -450,6 +464,7 @@ ReplyBody readReplyBody(Op op, Reader &in)
     case Op::Enrol:
     case Op::Update:
     case Op::Unlock:
+    case Op::Sso:
         return EmptyReply{};
     }
     in.fail();
@@ -458,13 +473,13 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::SshSign);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::Sso);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::SshSign));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::Sso));
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Lock) - 1, Request>, LockRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Enrol) - 1, Request>, EnrolRequest>);

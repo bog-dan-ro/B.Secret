@@ -6,7 +6,9 @@ Work in progress: `bsecret-core`, its broker `bsecretd` and the `bsecret` CLI ru
 prompts, and `bsecretd` serves the Secret Service API (`org.freedesktop.secrets`, for libsecret and
 QtKeychain programs) on B.QS's session bus ([docs/secret-service.md](docs/secret-service.md)) and the SSH
 agent protocol, signing with the card's PIV AUTH key after a prompt that names the program and the host
-([docs/ssh-agent.md](docs/ssh-agent.md)). The core
+([docs/ssh-agent.md](docs/ssh-agent.md)). With single sign-on on, a program B.QS started from the
+applications menu gets the secrets the user allowed it "always" without a prompt, if nothing tampers with it
+([docs/sso.md](docs/sso.md)). The core
 confines itself (namespaces, Landlock, MDWE, seccomp on x86_64), both programs write an audit log to the
 user's journal ([docs/hardening.md](docs/hardening.md)).
 
@@ -59,6 +61,7 @@ printf %s 'hunter2' | bsecret store 'ssh key' service=ssh
 bsecret search service=ssh                 # ID, collection, label, attributes
 bsecret get ID                             # B.QS asks for consent first
 bsecret lock
+bsecret sso on                             # single sign-on: B.QS asks you to confirm; off needs none
 ```
 
 Every entry belongs to the program that stored it (its executable's path); another program cannot
@@ -69,8 +72,8 @@ find, read or use it. `bsecret --help` lists every command.
 | Directory | What | May use |
 |---|---|---|
 | `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed), the audit log, the process flags both programs set | libc |
-| `src/identity` | the peer of a connected AF_UNIX socket from the kernel (`SO_PEERPIDFD`, `PIDFD_GET_INFO`, exe through the pidfd) and its owner id `exe:<path>` | libc |
-| `src/proto` | frame codecs of the native API, broker↔core and prompt channels ([docs/protocols.md](docs/protocols.md)); the SSH agent protocol and SSH blobs ([docs/ssh-agent.md](docs/ssh-agent.md)) | base |
+| `src/identity` | the peer of a connected AF_UNIX socket from the kernel (`SO_PEERPIDFD`, `PIDFD_GET_INFO`, exe through the pidfd) and its owner id `exe:<path>`; the single sign-on check of a peer (`Clean`: tracer, mapped files, Yama) | libc |
+| `src/proto` | frame codecs of the native API, broker↔core and prompt channels ([docs/protocols.md](docs/protocols.md)); the SSH agent protocol and SSH blobs ([docs/ssh-agent.md](docs/ssh-agent.md)) | base, identity (its `Clean` value) |
 | `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256, Argon2id, BLAKE2b MAC, padding, P-384 checks and ephemeral ECDH; for the SSH agent SHA-2, HMAC-SHA1 and Ed25519/ECDSA/RSA verification | the only user of libsodium and libcrypto |
 | `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |

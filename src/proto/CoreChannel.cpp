@@ -58,6 +58,10 @@ Result<ByteView> encodeForward(std::span<uint8_t> out, const Forward &f)
     w.u32(p.pid);
     w.u32(p.uid);
     w.u64(p.cgroupId);
+    w.u64(p.inode);
+    if (p.sso > identity::kLastClean)
+        w.fail();
+    w.u8(static_cast<uint8_t>(p.sso));
     ancestor(w, p.parent);
     ancestor(w, p.grandparent);
     w.bytes(f.message);
@@ -77,9 +81,13 @@ Result<Forward> decodeForward(ByteView message)
     f.peer.pid = in.u32();
     f.peer.uid = in.u32();
     f.peer.cgroupId = in.u64();
+    f.peer.inode = in.u64();
+    const uint8_t sso = in.u8();
+    f.peer.sso = static_cast<identity::Clean>(sso);
     f.peer.parent = ancestor(in);
     f.peer.grandparent = ancestor(in);
-    if (f.peer.owner.empty() || f.peer.exe.empty() || f.peer.exe.size() > kMaxExe)
+    if (f.peer.owner.empty() || f.peer.exe.empty() || f.peer.exe.size() > kMaxExe
+        || sso > static_cast<uint8_t>(identity::kLastClean))
         in.fail();
     f.message = rest(in);
     if (auto ended = wire::end(in); !ended)
