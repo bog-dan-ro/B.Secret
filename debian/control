@@ -24,6 +24,9 @@ Architecture: linux-any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Recommends: pcscd
 Enhances: bqs
+# bqs links B.Secret's prompt codec in statically; 0.2.0 changed the prompt
+# protocol (docs/protocols.md §3), so an older bqs cannot drive this core.
+Breaks: bqs (<< 0.2.20~)
 Description: hardened secret manager for the B.QS desktop
  B.Secret keeps passwords and keys for the B.QS desktop. Each secret belongs
  to the program that stored it, identified by the kernel rather than by what
@@ -33,7 +36,11 @@ Description: hardened secret manager for the B.QS desktop
  .
  It serves its own command-line client, bsecret, and the freedesktop Secret
  Service API on B.QS's session bus, so libsecret applications work
- unchanged. B.QS starts it; on its own it does nothing.
+ unchanged. It can be the session's SSH agent, signing with the card's PIV
+ authentication key, and its helpers bsecret-askpass (SSH_ASKPASS,
+ GIT_ASKPASS) and pinentry-bsecret (gpg-agent) put other programs' password
+ questions on its own prompt path. B.QS starts it; on its own it does
+ nothing.
 
 Package: bsecret-dev
 Architecture: linux-any
