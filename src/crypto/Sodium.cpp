@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <openssl/crypto.h>
 #include <sodium.h>
 
 namespace bsecret::crypto {
@@ -20,6 +21,11 @@ void ready()
 }
 
 } // namespace
+
+bool init()
+{
+    return sodium_init() >= 0 && OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr) == 1;
+}
 
 void randomBytes(std::span<uint8_t> out)
 {

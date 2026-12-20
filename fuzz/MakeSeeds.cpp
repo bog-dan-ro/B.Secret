@@ -3,16 +3,20 @@
 // v1 kind the codec parses (plus an unknown non-critical one; the TPM one is shaped like a sealed
 // object's TSS blobs, without a TPM) and three secrets, written with the
 // fuzzer's fixed master; and an index plaintext. Into PROTO_DIR: one message of each kind for
-// bsecret-fuzz-proto.
+// bsecret-fuzz-proto. Into PIV_DIR, if given: the card responses of TRANSCRIPT (a recorded session,
+// tests/apdu/), each as u16 big-endian length || bytes, for bsecret-fuzz-piv. Into PINENTRY_DIR: gpg-agent's
+// conversations, for bsecret-fuzz-pinentry. Into SSH_DIR: one input per parser of bsecret-fuzz-ssh.
 #include "custody/Passphrase.hpp"
 #include "custody/Recovery.hpp"
 #include "proto/CoreChannel.hpp"
 #include "proto/Native.hpp"
 #include "proto/Prompt.hpp"
+#include "proto/SshAgent.hpp"
 #include "vault/Vault.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <string>
 
 using namespace bsecret;
@@ -86,24 +90,200 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodeRequest(buf, 1, UpdateRequest{ id, kUpdateValue, {}, {}, "text/plain", view("value") }));
     ok &= add(encodeRequest(buf, 1, UnlockRequest{}));
     ok &= add(encodeReply(buf, Op::Item, 1, ItemReply{ item }));
+    // Ask (askpass, pinentry) and the peer's ancestry.
+    ok &= add(encodeRequest(buf, 1,
+                            AskRequest{ AskKind::NewSecret, "title", "Enter a passphrase", "Passphrase:", "OK",
+                                        "Cancel", "process 1 (uid 1000) on host" }));
+    ok &= add(encodeReply(buf, Op::Ask, 1, AskReply{ true, view("secret") }));
+    ok &= add(encodeReply(buf, Op::Ask, 1, AskReply{ false, {} }));
+    const AskPrompt ask{ "/usr/bin/bsecret-askpass",
+                         "/usr/bin/ssh-add",
+                         "ssh-add",
+                         "",
+                         "gpg-agent",
+                         "process 1",
+                         AskKind::Secret,
+                         "t",
+                         "Enter passphrase for key:",
+                         "P:",
+                         "OK",
+                         "No" };
+    ok &= add(encodePrompt(buf, 7, ask));
+    ok &= add(encodeAnswer(buf, kAskPrompt, 7, UnlockAnswer{ false, {} }));
+    {
+        static uint8_t inner[kMaxMessage];
+        auto status = encodeRequest(inner, 1, StatusRequest{});
+        const Bytes innerBytes = status ? Bytes(status->begin(), status->end()) : Bytes{};
+        const Bytes owner2 = { 'e', 'x', 'e', ':', '/', 'a' };
+        ok &= add(encodeForward(
+                buf, { 8, { owner2, "/a", 1, 1000, 2, { "/usr/bin/ssh", "ssh" }, { "", "bash" } }, innerBytes }));
+    }
     ok &= add(encodeAnswer(buf, kNewSecretPrompt, 5, UnlockAnswer{ false, view("passphrase") }));
     ok &= add(encodeAnswer(buf, kShowSecretPrompt, 6, Consent::AllowOnce));
     ok &= add(encodeAnswerError(buf, kUnlockPrompt, 2, { Errc::Policy }));
+    {
+        SshSignRequest sign;
+        const Bytes key(136, 'k'), data(323, 'd'), host(51, 'h'), sid(32, 's'), sig(83, 'g');
+        sign.key = key;
+        sign.data = data;
+        sign.hostKey = host;
+        sign.sessionId = sid;
+        sign.bindSignature = sig;
+        sign.destination = "[127.0.0.1]:2222";
+        sign.knownHosts = { "|1|c2FsdA==|aGFzaA==", "blade,192.168.0.25" };
+        ok &= add(encodeRequest(buf, 1, sign));
+        ok &= add(encodeRequest(buf, 1, SshIdentitiesRequest{}));
+        ok &= add(encodeReply(buf, Op::SshIdentities, 1, SshIdentitiesReply{ { { key, "PIV AUTH" } } }));
+        ok &= add(encodeReply(buf, Op::SshSign, 1, SshSignReply{ sig }));
+        ok &= add(encodePrompt(buf, 8,
+                               SshSignPrompt{ "/usr/bin/ssh", "/usr/bin/bash", "bash", "bogdan", "blade", "SHA256:abc",
+                                              "PIV AUTH", true, 5, true }));
+        ok &= add(encodeAnswer(buf, kSshSignPrompt, 8, SshAnswer{ Consent::AllowUntilLock, view("123456") }));
+    }
+    // Single sign-on: the switch, the Status flag, the peer's check, B.QS's launch record, "always".
+    ok &= add(encodeRequest(buf, 1, SsoRequest{ true }));
+    ok &= add(encodeReply(buf, Op::Sso, 1, EmptyReply{}));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 2, 5 }, true }));
+    {
+        const Bytes launched = { 'e', 'x', 'e', ':', '/', 'u', 's', 'r', '/', 'b', 'i', 'n', '/', 'b' };
+        const Bytes get = { 4, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        ok &= add(encodeForward(
+                buf, { 3, { launched, "/usr/bin/b", 10, 1000, 7, {}, {}, 0x5150, identity::Clean::Yes }, get }));
+    }
+    ok &= add(encodePrompt(buf, 9, LaunchQuery{ 0x5150 }));
+    ok &= add(encodeAnswer(buf, kLaunchQuery, 9, LaunchAnswer{ "/usr/bin/balsa" }));
+    ok &= add(encodeAnswer(buf, kLaunchQuery, 9, LaunchAnswer{}));
+    ok &= add(encodePrompt(buf, 10, ConfirmSsoPrompt{ "/usr/bin/bsecret" }));
+    ok &= add(encodePrompt(buf, 11, ConsentPrompt{ "/usr/bin/balsa", "mail", 4, true }));
+    ok &= add(encodeAnswer(buf, kConsentPrompt, 11, Consent::AllowAlways));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;
+}
+
+// gpg-agent 2.4.9's conversations with a pinentry (findings/bsecret-askpass-agent-20261219/pinentry.log).
+bool pinentrySeeds(const std::string &dir)
+{
+    static constexpr const char *kOptions =
+            "OPTION no-grab\nOPTION ttytype=xterm-256color\nOPTION allow-external-password-cache\n"
+            "OPTION default-ok=_OK\nOPTION default-cancel=_Cancel\nOPTION owner=625071/1000 dragon\n"
+            "GETINFO flavor\nGETINFO version\nGETINFO ttyinfo\nGETINFO pid\n";
+    const std::string seeds[] = {
+        std::string(kOptions)
+                + "SETKEYINFO --clear\nSETDESC Please enter the passphrase to%0Aprotect your new key\n"
+                  "SETPROMPT Passphrase:\nSETREPEATERROR does not match - try again\nSETREPEATOK Passphrases match.\n"
+                  "SETREPEAT Repeat:\nGETPIN\nBYE\n",
+        std::string(kOptions)
+                + "SETDESC Warning: You have entered an insecure passphrase.%0A%0A\n"
+                  "SETOK Take this one anyway\nSETCANCEL Enter new passphrase\nCONFIRM\nBYE\n",
+        std::string(kOptions)
+                + "SETKEYINFO n/903ECD96B52194DE0EB036E165754410FF24C2DF\n"
+                  "SETDESC Please enter the passphrase to unlock the OpenPGP secret key:%0A%22Probe%22%0A\n"
+                  "SETPROMPT Passphrase:\nSETERROR Bad passphrase\nGETPIN\nRESET\nCONFIRM --one-button\nMESSAGE\nBYE\n",
+    };
+    for (size_t i = 0; i < std::size(seeds); ++i) {
+        if (!save(dir + "/seed-" + std::to_string(i), Bytes(seeds[i].begin(), seeds[i].end())))
+            return false;
+    }
+    return true;
+}
+
+// One input per parser of FuzzSsh.cpp: its selector byte, then what ssh 10.6 sends or keeps.
+bool sshSeeds(const std::string &dir)
+{
+    auto u32 = [](Bytes &b, uint32_t v) {
+        for (int shift : { 24, 16, 8, 0 })
+            b.push_back(static_cast<uint8_t>(v >> shift));
+    };
+    auto str = [&](Bytes &b, ByteView s) {
+        u32(b, static_cast<uint32_t>(s.size()));
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    Bytes hostKey, hostSig, key, data, bind{ 0, 27 }, sign{ 0, 13 };
+    str(hostKey, view("ssh-ed25519"));
+    str(hostKey, Bytes(32, 1));
+    str(hostSig, view("ssh-ed25519"));
+    str(hostSig, Bytes(64, 2));
+    key = proto::ssh::p384KeyBlob(Bytes(97, 4));
+    str(data, Bytes(32, 3));
+    data.push_back(50);
+    str(data, view("bogdan"));
+    str(data, view("ssh-connection"));
+    str(data, view("publickey-hostbound-v00@openssh.com"));
+    data.push_back(1);
+    str(data, view("ecdsa-sha2-nistp384"));
+    str(data, key);
+    str(data, hostKey);
+    str(bind, view("session-bind@openssh.com"));
+    str(bind, hostKey);
+    str(bind, Bytes(32, 3));
+    str(bind, hostSig);
+    bind.push_back(0);
+    str(sign, key);
+    str(sign, data);
+    u32(sign, 0);
+    auto prefixed = [](uint8_t selector, ByteView b) {
+        Bytes out{ selector };
+        out.insert(out.end(), b.begin(), b.end());
+        return out;
+    };
+    using namespace std::string_literals;
+    const std::string argv = "-o\0HostName=%h.example\0-p\0002222\0u@Blade\0ls\0-p\0003"s; // NULs between
+    const std::string knownHosts =
+            "|1|c2FsdA==|aGFzaA== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\n"
+            "@cert-authority *.x ssh-ed25519 AAAA\nplain,10.0.0.1 ssh-rsa AAAAB3Nza\n";
+    const Bytes seeds[] = {
+        Bytes{ 0, 11 },
+        bind,
+        sign,
+        prefixed(1, hostKey),
+        prefixed(2, hostSig),
+        prefixed(3, data),
+        prefixed(4, Bytes{ 0x30, 0x08, 0x02, 0x02, 0x00, 0x80, 0x02, 0x02, 0x00, 0x01 }),
+        prefixed(5, view("Zm9vYmFy")),
+        prefixed(6, view(argv)),
+        prefixed(7, view(knownHosts)),
+    };
+    for (size_t i = 0; i < std::size(seeds); ++i) {
+        if (!save(dir + "/seed-" + std::to_string(i), seeds[i]))
+            return false;
+    }
+    return true;
+}
+
+// The "< hex" lines of a transcript, framed as FuzzPiv.cpp reads them.
+bool pivSeed(const std::string &dir, const std::string &transcript)
+{
+    std::ifstream in(transcript);
+    Bytes out;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.starts_with("< "))
+            continue;
+        const std::string hex = line.substr(2);
+        out.push_back(static_cast<uint8_t>(hex.size() / 2 >> 8));
+        out.push_back(static_cast<uint8_t>(hex.size() / 2));
+        for (size_t i = 0; i + 1 < hex.size(); i += 2)
+            out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+    }
+    return !out.empty() && save(dir + "/roundtrip", out);
 }
 
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR\n", argv[0]);
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7) {
+        std::fprintf(stderr, "usage: %s VAULT_DIR PROTO_DIR [PIV_DIR TRANSCRIPT [PINENTRY_DIR [SSH_DIR]]]\n", argv[0]);
         return 2;
     }
+    if (argc >= 6 && !pinentrySeeds(argv[5]))
+        return 1;
+    if (argc == 7 && !sshSeeds(argv[6]))
+        return 1;
     const std::string dir = argv[1];
     if (!protoSeeds(argv[2]))
+        return 1;
+    if (argc >= 5 && !pivSeed(argv[3], argv[4]))
         return 1;
     auto master = secureArena().allocate(kMasterSize);
     auto kek = secureArena().allocate(crypto::kKeySize);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Identity.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -11,6 +12,9 @@
 // has no extern "C" and no include guard: use only its struct and constants, include it once.
 #include <sys/pidfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace bsecret::identity {
 
@@ -57,7 +61,57 @@ Result<std::string> readExe(int pidfd, pid_t pid)
     return exe;
 }
 
+// /proc/<pid>/comm, checked against the pidfd like the exe.
+Result<std::string> readName(int pidfd, pid_t pid)
+{
+    char path[48];
+    std::snprintf(path, sizeof path, "/proc/%d/comm", static_cast<int>(pid));
+    const Fd fd(open(path, O_RDONLY | O_CLOEXEC));
+    if (!fd)
+        return systemFail();
+    pidfd_info again;
+    if (!getInfo(pidfd, again, PIDFD_INFO_PID) || again.pid != static_cast<uint32_t>(pid))
+        return fail(Errc::System, ESRCH);
+    char name[64];
+    const ssize_t n = read(fd.get(), name, sizeof name);
+    if (n < 0)
+        return systemFail();
+    std::string s(name, static_cast<size_t>(n));
+    while (!s.empty() && s.back() == '\n')
+        s.pop_back();
+    return s;
+}
+
 } // namespace
+
+Result<Ancestor> parentOf(int pidfd)
+{
+    pidfd_info info;
+    if (!getInfo(pidfd, info, PIDFD_INFO_PID))
+        return systemFail();
+    if (info.ppid <= 1)
+        return fail(Errc::NotFound);
+    const auto ppid = static_cast<pid_t>(info.ppid);
+    Fd parent(static_cast<int>(syscall(SYS_pidfd_open, ppid, 0)));
+    if (!parent)
+        return systemFail();
+    pidfd_info again;
+    if (!getInfo(pidfd, again, PIDFD_INFO_PID))
+        return systemFail();
+    if (again.ppid != info.ppid)
+        return fail(Errc::System, ESRCH); // reparented meanwhile: the pid may name another process now
+    Ancestor a;
+    auto name = readName(parent.get(), ppid);
+    if (!name)
+        return std::unexpected(name.error());
+    a.name = std::move(*name);
+    if (auto exe = readExe(parent.get(), ppid))
+        a.exe = std::move(*exe);
+    else if (exe.error().code != Errc::System || (exe.error().detail != EACCES && exe.error().detail != EPERM))
+        return std::unexpected(exe.error());
+    a.pidfd = std::move(parent);
+    return a;
+}
 
 Result<PeerIdentity> pidfdIdentity(Fd pidfd)
 {
@@ -69,6 +123,10 @@ Result<PeerIdentity> pidfdIdentity(Fd pidfd)
     peer.uid = info.euid;
     peer.gid = info.egid;
     peer.cgroupId = info.cgroupid;
+    struct stat st;
+    if (fstat(pidfd.get(), &st) != 0)
+        return systemFail();
+    peer.inode = static_cast<uint64_t>(st.st_ino);
     auto exe = readExe(pidfd.get(), peer.pid);
     if (!exe)
         return std::unexpected(exe.error());
@@ -84,6 +142,36 @@ Result<PeerIdentity> peerIdentity(int socket)
     if (getsockopt(socket, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) != 0)
         return systemFail();
     return pidfdIdentity(Fd(fd));
+}
+
+Result<std::vector<std::string>> commandLine(const PeerIdentity &peer, size_t limit)
+{
+    char path[48];
+    std::snprintf(path, sizeof path, "/proc/%d/cmdline", static_cast<int>(peer.pid));
+    const Fd fd(open(path, O_RDONLY | O_CLOEXEC));
+    if (!fd)
+        return systemFail();
+    pidfd_info again;
+    if (!getInfo(peer.pidfd.get(), again, PIDFD_INFO_PID) || again.pid != static_cast<uint32_t>(peer.pid))
+        return fail(Errc::System, ESRCH);
+    std::string text(limit, '\0');
+    size_t length = 0;
+    while (length < limit) {
+        const ssize_t n = read(fd.get(), text.data() + length, limit - length);
+        if (n < 0)
+            return systemFail();
+        if (n == 0)
+            break;
+        length += static_cast<size_t>(n);
+    }
+    text.resize(length);
+    std::vector<std::string> argv;
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find('\0', start), text.size());
+        argv.emplace_back(text, start, end - start);
+        start = end + 1;
+    }
+    return argv;
 }
 
 Result<Bytes> ownerId(const PeerIdentity &peer)

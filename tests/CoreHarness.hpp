@@ -13,6 +13,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sys/socket.h>
@@ -24,14 +25,14 @@ namespace bsecret::test {
 using namespace bsecret::proto;
 using namespace std::chrono_literals;
 
-constexpr std::string_view kPassphrase = "correct horse";
+inline constexpr std::string_view kPassphrase = "correct horse";
 
-crypto::Key key(const SecureBuffer &b)
+inline crypto::Key key(const SecureBuffer &b)
 {
     return b.span().first<crypto::kKeySize>();
 }
 
-Bytes bytesOf(std::string_view s)
+inline Bytes bytesOf(std::string_view s)
 {
     return { s.begin(), s.end() };
 }
@@ -46,6 +47,16 @@ struct Seen
     bool locked = false;
     std::vector<uint16_t> items; // ConfirmEnrol: the custodies proposed
     std::string text; // ShowSecret: what B.QS was asked to show
+    // Ask: the requester and its starter as the broker found them, and the program's own text.
+    std::string requester, requesterName, starter, starterName, reported;
+    AskKind kind = AskKind::Secret;
+    std::string title, description, prompt, ok, cancel;
+    // SshSign: the account, the confirmed host name, the fingerprint, the key; whether the PIN is asked and
+    // "until lock" offered (tries above).
+    std::string user, host, fingerprint, key;
+    bool askPin = false, untilLock = false;
+    bool always = false; // Consent: "always for this program" offered
+    uint64_t inode = 0; // Launch: the process asked about
 };
 struct Scripted
 {
@@ -53,17 +64,22 @@ struct Scripted
     std::string pin;
     std::optional<Consent> consent;
 };
-Scripted pin(std::string_view p)
+inline Scripted pin(std::string_view p)
 {
     return { false, std::string(p), std::nullopt };
 }
-Scripted cancel()
+inline Scripted cancel()
 {
     return { true, {}, std::nullopt };
 }
-Scripted consent(Consent c)
+inline Scripted consent(Consent c)
 {
     return { false, {}, c };
+}
+// An SshSign answer: the choice, and the PIN when the prompt asks for it.
+inline Scripted consent(Consent c, std::string_view pin)
+{
+    return { false, std::string(pin), c };
 }
 
 class FakeBqs
@@ -107,6 +123,13 @@ public:
         std::lock_guard lock(m_mutex);
         m_seen.clear();
     }
+    // As B.QS records a process it started from a system entry: Launch(inode) answers program. A Launch query
+    // takes no scripted answer.
+    void launched(uint64_t inode, std::string program)
+    {
+        std::lock_guard lock(m_mutex);
+        m_launches[inode] = std::move(program);
+    }
 
 private:
     void loop()
@@ -131,6 +154,11 @@ private:
                         } else if constexpr (std::is_same_v<T, ConsentPrompt>) {
                             s.exe = p.exe;
                             s.label = p.label;
+                            s.always = p.always;
+                        } else if constexpr (std::is_same_v<T, LaunchQuery>) {
+                            s.inode = p.inode;
+                        } else if constexpr (std::is_same_v<T, ConfirmSsoPrompt>) {
+                            s.exe = p.exe;
                         } else if constexpr (std::is_same_v<T, StateNote>) {
                             s.locked = p.locked;
                         } else if constexpr (std::is_same_v<T, ConfirmEnrolPrompt>) {
@@ -139,17 +167,44 @@ private:
                                 s.items.push_back(i.custody);
                         } else if constexpr (std::is_same_v<T, NewSecretPrompt>) {
                             s.custody = p.custody;
-                        } else {
+                        } else if constexpr (std::is_same_v<T, ShowSecretPrompt>) {
                             s.custody = p.custody;
                             s.text = p.text;
+                        } else if constexpr (std::is_same_v<T, SshSignPrompt>) {
+                            s.exe = p.exe;
+                            s.starter = p.starter;
+                            s.starterName = p.starterName;
+                            s.user = p.user;
+                            s.host = p.host;
+                            s.fingerprint = p.fingerprint;
+                            s.key = p.key;
+                            s.askPin = p.askPin;
+                            s.tries = p.tries;
+                            s.untilLock = p.untilLock;
+                        } else {
+                            s.exe = p.exe;
+                            s.requester = p.requester;
+                            s.requesterName = p.requesterName;
+                            s.starter = p.starter;
+                            s.starterName = p.starterName;
+                            s.reported = p.reported;
+                            s.kind = p.kind;
+                            s.title = p.title;
+                            s.description = p.description;
+                            s.prompt = p.prompt;
+                            s.ok = p.ok;
+                            s.cancel = p.cancel;
                         }
                     },
                     prompt->prompt);
             std::optional<Scripted> next;
+            std::string program;
             {
                 std::lock_guard lock(m_mutex);
                 m_seen.push_back(s);
-                if (s.type != kStateNote && !m_script.empty()) {
+                if (const auto it = m_launches.find(s.inode); s.type == kLaunchQuery && it != m_launches.end())
+                    program = it->second;
+                if (s.type != kStateNote && s.type != kLaunchQuery && !m_script.empty()) {
                     next = m_script.front();
                     m_script.pop_front();
                 }
@@ -157,8 +212,13 @@ private:
             if (s.type == kStateNote)
                 continue;
             Result<ByteView> reply = fail(Errc::Policy);
-            if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
+            if (s.type == kLaunchQuery)
+                reply = encodeAnswer(out, s.type, prompt->header.id, LaunchAnswer{ program });
+            else if (!next) // nothing scripted: refuse, so an unexpected prompt cannot hang the test
                 reply = encodeAnswerError(out, s.type, prompt->header.id, { Errc::Policy });
+            else if (s.type == kSshSignPrompt)
+                reply = encodeAnswer(out, s.type, prompt->header.id,
+                                     SshAnswer{ next->consent.value_or(Consent::Deny), view(next->pin) });
             else if (!takesSecret(s.type))
                 reply = encodeAnswer(out, s.type, prompt->header.id, next->consent.value_or(Consent::Deny));
             else
@@ -172,6 +232,7 @@ private:
     std::mutex m_mutex;
     std::deque<Scripted> m_script;
     std::vector<Seen> m_seen;
+    std::map<uint64_t, std::string> m_launches;
     std::thread m_thread;
 };
 

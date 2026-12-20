@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // bsecret-piv-live: one wrap -> unlock -> reset round trip on a real card, slot 83 (P-384) only.
 //   bsecret-piv-live [--readonly] [--record FILE] < pin
+//   bsecret-piv-live --sign [--record FILE] < pin: the SSH agent's card operations on slot 9A instead
+//   (readAuthKey, pinTries, signAuth of a fixed message's SHA-384, the signature checked on the host).
 // readSlotKey, wrap a random master (host only), pinTries, unwrap (VERIFY + GENERAL
 // AUTHENTICATE, card reset), pinTries again: the PIN must not be verified any more.
 // Test-card rules: no VERIFY unless the counter is full (5, PivApplet's default), one VERIFY,
@@ -9,6 +11,7 @@
 #include "Transcript.hpp"
 #include "custody/piv/PcscTransport.hpp"
 #include "custody/piv/Piv.hpp"
+#include "proto/SshAgent.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -36,20 +39,77 @@ int failed(const char *step, const Error &e)
     return 1;
 }
 
+// The SSH agent's part (handoff 05, B): slot 9A's public key, one signature, the card reset.
+int sign(ByteView pin, const char *record)
+{
+    piv::PcscTransport pcsc;
+    test::RecordingTransport card(pcsc);
+    auto t0 = Clock::now();
+    auto key = piv::readAuthKey(card);
+    if (!key)
+        return failed("read 9A key", key.error());
+    std::printf("  %-28s %8.1f ms  alg %02X, point %02X%02X%02X...\n", "read 9A key (session 1)", since(t0), key->alg,
+                key->point[0], key->point[1], key->point[2]);
+    t0 = Clock::now();
+    auto tries = piv::pinTries(card);
+    if (!tries)
+        return failed("PIN tries", tries.error());
+    std::printf("  %-28s %8.1f ms  %d\n", "PIN tries (session 2)", since(t0), *tries);
+    if (*tries != kFullCounter) {
+        std::printf("  PIN counter %d, not %d: no VERIFY on a counter that is not full\nFAILED\n", *tries,
+                    kFullCounter);
+        return 1;
+    }
+    const ByteView message = view("B.Secret SSH agent live signature test");
+    std::array<uint8_t, crypto::kSha384Size> digest;
+    crypto::sha384(digest, message);
+    t0 = Clock::now();
+    auto der = piv::signAuth(card, pin, *tries, digest);
+    if (!der)
+        return failed("sign", der.error());
+    std::printf("  %-28s %8.1f ms  DER %zu bytes\n", "sign (session 3, reset)", since(t0), der->size());
+    const auto blob = proto::ssh::p384SignatureBlob(*der);
+    const auto parsed = blob ? proto::ssh::parseSignature(*blob) : std::nullopt;
+    const bool valid = parsed && crypto::ecdsaVerify(crypto::Curve::P384, key->point, message, parsed->r, parsed->s);
+    std::printf("  %-28s %s\n", "signature on the host", valid ? "VALID" : "INVALID");
+    t0 = Clock::now();
+    auto after = piv::pinTries(card);
+    if (!after)
+        return failed("PIN tries after", after.error());
+    std::printf("  %-28s %8.1f ms  %d (%s)\n", "PIN tries after (session 4)", since(t0), *after,
+                *after == kFullCounter ? "not verified" : "unexpected");
+    if (record) {
+        test::Transcript t;
+        t.values["point"] = Bytes(key->point.begin(), key->point.end());
+        t.values["message"] = Bytes(message.begin(), message.end());
+        t.values["signature"] = *der;
+        t.values["pin"] = Bytes(pin.begin(), pin.end()); // the test card's PIN, the PIV default
+        t.events = card.events;
+        std::ofstream(record) << test::formatTranscript(t);
+        std::printf("  transcript written to %s\n", record);
+    }
+    const bool ok = valid && *after == kFullCounter;
+    std::puts(ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     bool readonly = false;
+    bool signMode = false;
     const char *record = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--readonly"))
             readonly = true;
+        else if (!std::strcmp(argv[i], "--sign"))
+            signMode = true;
         else if (!std::strcmp(argv[i], "--record") && i + 1 < argc)
             record = argv[++i];
         else {
-            std::fprintf(stderr, "usage: %s [--readonly] [--record FILE] < pin\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--readonly | --sign] [--record FILE] < pin\n", argv[0]);
             return 2;
         }
     }
@@ -71,6 +131,8 @@ int main(int argc, char **argv)
         }
         pin->shrink(pinLength);
     }
+    if (signMode)
+        return sign(pin->span(), record);
 
     piv::PcscTransport pcsc;
     test::RecordingTransport card(pcsc);

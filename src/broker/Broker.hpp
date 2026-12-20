@@ -32,14 +32,17 @@ struct SourceUnref
 using Event = std::unique_ptr<sd_event, EventUnref>;
 using Source = std::unique_ptr<sd_event_source, SourceUnref>;
 
+class Agent;
+
 class Broker
 {
 public:
     static constexpr size_t kMaxClients = 64;
 
     // core: the socketpair end from bsecret-core. runtimeDir: $XDG_RUNTIME_DIR; the socket is
-    // <runtimeDir>/bsecret/socket, the directory 0700 and ours (anything else is refused).
-    static Result<std::unique_ptr<Broker>> create(Fd core, const std::string &runtimeDir);
+    // <runtimeDir>/bsecret/socket, the directory 0700 and ours (anything else is refused). sshAgent: also
+    // serve <runtimeDir>/bsecret/ssh-agent (Agent.hpp; B.QS's setting, BSECRET_SSH_AGENT=1).
+    static Result<std::unique_ptr<Broker>> create(Fd core, const std::string &runtimeDir, bool sshAgent = false);
     Broker(const Broker &) = delete;
     Broker &operator=(const Broker &) = delete;
     ~Broker();
@@ -60,6 +63,11 @@ private:
         uint32_t pid = 0;
         uint32_t uid = 0;
         uint64_t cgroupId = 0;
+        Fd pidfd; // for the single sign-on check at each Get
+        uint64_t inode = 0;
+        // Who started the client, and who started that one (empty: none, or not identifiable): what an
+        // Ask prompt shows as the requester.
+        std::string parentExe, parentName, grandparentExe, grandparentName;
     };
 
     Broker() = default;
@@ -87,6 +95,7 @@ private:
     std::vector<uint8_t> m_rx;
     std::vector<uint8_t> m_tx;
     std::unique_ptr<SecretService> m_secrets; // after m_event: its bus is attached to the loop
+    std::unique_ptr<Agent> m_agent; // after m_event, likewise
 };
 
 } // namespace bsecret::broker

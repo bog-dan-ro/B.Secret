@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Broker.hpp"
 
+#include "Agent.hpp"
+#include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
+#include "identity/Clean.hpp"
 #include "identity/Identity.hpp"
 #include "proto/CoreChannel.hpp"
 #include "proto/Native.hpp"
@@ -30,8 +33,10 @@ ssize_t receive(int fd, std::vector<uint8_t> &buf, size_t limit)
     const ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     if (n < 0)
         return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? -1 : 0;
-    if (msg.msg_flags & MSG_TRUNC)
+    if (msg.msg_flags & MSG_TRUNC) {
+        audit::event("refused", { { "reason", "oversized" } });
         return 0;
+    }
     return n;
 }
 
@@ -62,7 +67,7 @@ Result<Fd> listenOn(const std::string &runtimeDir, std::string &path)
 
 } // namespace
 
-Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runtimeDir)
+Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runtimeDir, bool sshAgent)
 {
     std::unique_ptr<Broker> b(new Broker);
     b->m_rx.resize(proto::kMaxCoreMessage);
@@ -89,11 +94,18 @@ Result<std::unique_ptr<Broker>> Broker::create(Fd core, const std::string &runti
     b->m_coreSource.reset(coreSource);
     Broker *self = b.get();
     b->m_secrets = SecretService::start(e, [self](ByteView forward) { self->toCore(forward); });
+    if (sshAgent) {
+        auto agent = Agent::start(e, runtimeDir + "/bsecret", [self](ByteView forward) { self->toCore(forward); });
+        if (!agent)
+            return std::unexpected(agent.error());
+        b->m_agent = std::move(*agent);
+    }
     return b;
 }
 
 Broker::~Broker()
 {
+    m_agent.reset();
     m_clients.clear();
     if (!m_path.empty())
         unlink(m_path.c_str());
@@ -141,21 +153,44 @@ void Broker::accept()
         if (m_clients.size() >= kMaxClients)
             continue;
         auto peer = identity::peerIdentity(fd.get());
-        if (!peer || peer->uid != geteuid())
-            continue; // unidentifiable, or another user (root): not served
+        if (!peer) {
+            const std::string detail = std::to_string(peer.error().detail);
+            audit::event("refused",
+                         { { "reason", "unidentifiable" },
+                           { "error", audit::errorName(peer.error().code) },
+                           { "detail", detail } });
+            continue;
+        }
+        if (peer->uid != geteuid()) { // another user (root): not served
+            const std::string uid = std::to_string(peer->uid);
+            audit::event("refused", { { "reason", "uid" }, { "uid", uid }, { "exe", peer->exe } });
+            continue;
+        }
         auto c = std::make_unique<Client>();
         c->broker = this;
         c->id = m_next++;
-        if (m_next & SecretService::kConnBit) // the D-Bus calls' numbers
+        if (m_next >= Agent::kConnBit) // the agent's and the D-Bus calls' numbers
             m_next = 1;
         c->exe = peer->exe;
         c->pid = static_cast<uint32_t>(peer->pid);
         c->uid = peer->uid;
         c->cgroupId = peer->cgroupId;
-        if (auto owner = identity::ownerId(*peer))
+        c->inode = peer->inode;
+        if (auto owner = identity::ownerId(*peer)) {
             c->owner = std::move(*owner);
-        else
+        } else {
             c->refused = owner.error();
+            audit::event("refused", { { "reason", "owner" }, { "exe", peer->exe } });
+        }
+        if (auto parent = identity::parentOf(peer->pidfd.get())) {
+            c->parentExe = parent->exe;
+            c->parentName = parent->name;
+            if (auto grandparent = identity::parentOf(parent->pidfd.get())) {
+                c->grandparentExe = grandparent->exe;
+                c->grandparentName = grandparent->name;
+            }
+        }
+        c->pidfd = std::move(peer->pidfd);
         sd_event_source *source = nullptr;
         if (sd_event_add_io(m_event.get(), &source, fd.get(), EPOLLIN, onClient, c.get()) < 0)
             continue;
@@ -175,6 +210,10 @@ void Broker::read(Client &c)
     const ByteView message(m_rx.data(), static_cast<size_t>(n));
     auto request = proto::decodeRequest(message);
     std::optional<Error> answer = request ? c.refused : std::optional<Error>(request.error());
+    if (request && !answer
+        && (std::holds_alternative<proto::SshIdentitiesRequest>(request->request)
+            || std::holds_alternative<proto::SshSignRequest>(request->request)))
+        answer = Error{ Errc::Policy }; // the agent socket's operations: their fields are the broker's word
     if (answer) {
         Reader in(message);
         const auto header = proto::wire::readHeader(in);
@@ -186,7 +225,17 @@ void Broker::read(Client &c)
         if (error)
             reply(c, *error);
     } else {
-        const proto::Peer peer{ c.owner, c.exe, c.pid, c.uid, c.cgroupId };
+        proto::Peer peer{ c.owner,
+                          c.exe,
+                          c.pid,
+                          c.uid,
+                          c.cgroupId,
+                          { c.parentExe, c.parentName },
+                          { c.grandparentExe, c.grandparentName },
+                          c.inode };
+        // Single sign-on (docs/sso.md): checked at every release, now, not at connect.
+        if (std::holds_alternative<proto::GetRequest>(request->request))
+            peer.sso = identity::cleanCheck(c.pidfd.get(), static_cast<pid_t>(c.pid));
         if (auto forward = proto::encodeForward(m_tx, { c.id, peer, message })) {
             toCore(*forward);
             sd_event_source_set_enabled(c.source.get(), SD_EVENT_OFF); // one request at a time
@@ -259,6 +308,9 @@ void Broker::fromCore()
         if (back->conn & SecretService::kConnBit) {
             if (m_secrets)
                 m_secrets->back(back->conn, back->message);
+        } else if (back->conn & Agent::kConnBit) {
+            if (m_agent)
+                m_agent->back(back->conn, back->message);
         } else if (const auto it = m_clients.find(back->conn); it != m_clients.end()) {
             Client &c = *it->second;
             reply(c, back->message);

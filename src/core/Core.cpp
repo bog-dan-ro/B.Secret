@@ -3,6 +3,7 @@
 
 #include "Enrol.hpp"
 
+#include "base/Audit.hpp"
 #include "identity/Identity.hpp"
 #include "vault/VaultFile.hpp"
 
@@ -105,10 +106,29 @@ void Core::lock()
 {
     const bool wasUnlocked = !locked();
     m_master.reset();
+    m_cardPin.reset();
     m_vault = {};
     m_grants.clear();
+    m_sshGrants.clear();
+    if (m_cardEvents && m_custodies.card)
+        m_custodies.card->unwatch();
+    m_cardEvents.reset();
     if (wasUnlocked)
         m_prompter->note(true);
+}
+
+void Core::checkCard()
+{
+    if (!m_cardEvents)
+        return;
+    const auto now = m_custodies.card->presence();
+    if (now && *now == *m_cardEvents)
+        return;
+    lock();
+    audit::event("lock",
+                 { { "exe", "-" },
+                   { "reason", now || now.error().code == Errc::NotFound ? "card-removed" : "card-unknown" },
+                   { "result", "ok" } });
 }
 
 crypto::Key Core::master() const
@@ -134,19 +154,105 @@ Result<ByteView> Core::handle(const proto::Peer &peer, ByteView message)
     identity::PeerIdentity claimed;
     claimed.exe = std::string(peer.exe);
     const auto owner = identity::ownerId(claimed);
-    if (peer.uid != geteuid() || !owner || !sameBytes(*owner, peer.owner))
+    if (peer.uid != geteuid() || !owner || !sameBytes(*owner, peer.owner)) {
+        audit::event("refused", { { "reason", "peer" }, { "exe", peer.exe } });
         return proto::encodeError(m_reply.span(), op, h.id, { Errc::Policy });
+    }
 
+    m_storedId.reset();
+    m_decision = nullptr;
+    m_ssoReason = nullptr;
     auto reply = run(peer, h, decoded->request);
+    audit(op, peer, decoded->request, reply);
     if (!reply)
         return proto::encodeError(m_reply.span(), op, h.id, reply.error());
     return reply;
+}
+
+// The request's audit line (docs/hardening.md): what releases or changes a secret, enrolment and lock.
+// Not Status, Search or Item, which release nothing; an unlock is logged per attempt (Unlock.cpp).
+void Core::audit(proto::Op op, const proto::Peer &peer, const proto::Request &request,
+                 const Result<ByteView> &reply) const
+{
+    const char *name = nullptr;
+    switch (op) {
+    case proto::Op::Store:
+        name = "store";
+        break;
+    case proto::Op::Get:
+        name = "get";
+        break;
+    case proto::Op::Delete:
+        name = "delete";
+        break;
+    case proto::Op::Hmac:
+        name = "hmac";
+        break;
+    case proto::Op::Derive:
+        name = "derive";
+        break;
+    case proto::Op::Update:
+        name = "update";
+        break;
+    case proto::Op::Lock:
+        name = "lock";
+        break;
+    case proto::Op::Enrol:
+        name = "enrol";
+        break;
+    case proto::Op::Sso:
+        name = "sso";
+        break;
+    default:
+        return;
+    }
+    const char *result = reply ? "ok" : audit::errorName(reply.error().code);
+    if (const auto *e = std::get_if<proto::EnrolRequest>(&request)) {
+        std::string custodies;
+        for (const proto::WantedRecipient &w : e->recipients)
+            custodies += (custodies.empty() ? "" : ",") + std::string(proto::custodyName(w.type));
+        audit::event(name, { { "exe", peer.exe }, { "custodies", custodies }, { "result", result } });
+        return;
+    }
+    if (op == proto::Op::Lock) {
+        audit::event(name, { { "exe", peer.exe }, { "reason", "request" }, { "result", result } });
+        return;
+    }
+    if (const auto *s = std::get_if<proto::SsoRequest>(&request)) {
+        audit::event(name, { { "exe", peer.exe }, { "state", s->on ? "on" : "off" }, { "result", result } });
+        return;
+    }
+    std::optional<proto::SecretId> id = m_storedId;
+    std::visit(
+            [&](const auto &r) {
+                if constexpr (requires { r.id; })
+                    id = r.id;
+            },
+            request);
+    const std::string idHex = id ? audit::hex(*id) : std::string("-");
+    if (m_decision && m_ssoReason)
+        audit::event(name,
+                     { { "exe", peer.exe },
+                       { "id", idHex },
+                       { "decision", m_decision },
+                       { "sso", m_ssoReason },
+                       { "result", result } });
+    else if (m_decision)
+        audit::event(name, { { "exe", peer.exe }, { "id", idHex }, { "decision", m_decision }, { "result", result } });
+    else
+        audit::event(name, { { "exe", peer.exe }, { "id", idHex }, { "result", result } });
 }
 
 Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, const proto::Request &request)
 {
     if (std::holds_alternative<proto::StatusRequest>(request))
         return status(h);
+    if (const auto *a = std::get_if<proto::AskRequest>(&request))
+        return ask(peer, h, *a);
+    if (std::holds_alternative<proto::SshIdentitiesRequest>(request))
+        return sshIdentities(h);
+    if (const auto *s = std::get_if<proto::SshSignRequest>(&request))
+        return sshSign(peer, h, *s);
     if (std::holds_alternative<proto::LockRequest>(request)) {
         lock();
         return proto::encodeReply(m_reply.span(), proto::Op::Lock, h.id, proto::EmptyReply{});
@@ -164,6 +270,7 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
                               [&](const proto::DeriveRequest &r) { return derive(peer, h, r); },
                               [&](const proto::ItemRequest &r) { return item(peer, h, r); },
                               [&](const proto::UpdateRequest &r) { return update(peer, h, r); },
+                              [&](const proto::SsoRequest &r) { return sso(peer, h, r); },
                               [&](const proto::UnlockRequest &) {
                                   return proto::encodeReply(m_reply.span(), proto::Op::Unlock, h.id,
                                                             proto::EmptyReply{});
@@ -183,14 +290,24 @@ Result<void> Core::unlock()
     auto outer = vault::readOuter(*file);
     if (!outer)
         return std::unexpected(outer.error());
-    auto master = unlockMaster(*outer, *m_prompter, m_custodies);
-    if (!master)
-        return std::unexpected(master.error());
-    auto opened = vault::openVault(*file, master->span().first<crypto::kKeySize>());
+    auto unlocked = unlockMaster(*outer, *m_prompter, m_custodies);
+    if (!unlocked)
+        return std::unexpected(unlocked.error());
+    auto opened = vault::openVault(*file, unlocked->master.span().first<crypto::kKeySize>());
     if (!opened)
         return std::unexpected(opened.error());
-    m_master = std::move(*master);
+    m_master = std::move(unlocked->master);
+    m_cardPin = std::move(unlocked->cardPin);
     m_vault = std::move(*opened);
+    // Opened by the card: watch it from now on. A transport that cannot tell is not watched; a check that fails
+    // here fails closed: the count is 16 bits, so the next check locks.
+    if (unlocked->byCard && m_custodies.card) {
+        auto events = m_custodies.card->presence();
+        if (events)
+            m_cardEvents = *events;
+        else if (events.error().code != Errc::Unsupported)
+            m_cardEvents = 0x10000;
+    }
     m_prompter->note(false);
     return {};
 }
@@ -216,20 +333,83 @@ const vault::Entry *Core::findOwn(ByteView owner, const proto::SecretId &id) con
     return nullptr; // also for another owner's id: its existence is not revealed
 }
 
+// Whether B.QS started this very process from a system desktop entry, with this program (docs/sso.md, S1):
+// B.QS keeps a record per such launch, keyed by the pidfd inode, which no other process ever has. A wrapper
+// or a script runs another executable than the one B.QS started, and is not one. A failed query is a no.
+bool Core::launched(const proto::Peer &peer)
+{
+    auto answer = m_prompter->ask(proto::LaunchQuery{ peer.inode });
+    if (!answer)
+        return false;
+    const std::string_view program = std::get<proto::LaunchAnswer>(*answer).program;
+    return !program.empty() && program == peer.exe;
+}
+
+// A raw release. Single sign-on first (handoff 05, A3): while it is on, an entry marked "always for this
+// program" is released with no prompt to a clean program B.QS started from a system entry. Otherwise the
+// grants of "until lock", then the prompt, which offers "always" only to such a program.
 Result<void> Core::consent(const proto::Peer &peer, const vault::Entry &entry)
 {
     auto grant = std::pair{ Bytes(entry.owner), entry.id };
-    if (m_grants.contains(grant))
+    const bool marked = (entry.policy & vault::kPolicyAlways) != 0;
+    const bool qualifies = m_vault.sso && peer.sso == identity::Clean::Yes && launched(peer);
+    if (m_vault.sso && marked) {
+        if (qualifies) {
+            m_decision = "sso";
+            return {};
+        }
+        m_ssoReason = peer.sso == identity::Clean::Yes ? "launch" : identity::cleanName(peer.sso).data();
+    }
+    if (m_grants.contains(grant)) {
+        m_decision = "granted"; // "until lock", given earlier
         return {};
-    auto answer = m_prompter->ask(proto::ConsentPrompt{ peer.exe, entry.label, static_cast<uint8_t>(proto::Op::Get) });
+    }
+    auto answer = m_prompter->ask(
+            proto::ConsentPrompt{ peer.exe, entry.label, static_cast<uint8_t>(proto::Op::Get), qualifies });
     if (!answer)
         return std::unexpected(answer.error());
     const auto consent = std::get<proto::Consent>(*answer);
-    if (consent == proto::Consent::Deny)
+    if (consent == proto::Consent::Deny) {
+        m_decision = "denied";
         return fail(Errc::Policy);
-    if (consent == proto::Consent::AllowUntilLock)
+    }
+    m_decision = "once";
+    if (consent == proto::Consent::AllowUntilLock) {
+        m_decision = "until-lock";
         m_grants.insert(std::move(grant));
+    } else if (consent == proto::Consent::AllowAlways) {
+        if (!qualifies)
+            return fail(Errc::Malformed); // B.QS chose what the prompt did not offer
+        vault::Vault next = m_vault;
+        for (vault::Entry &e : next.entries) {
+            if (e.id == grant.second && e.owner == grant.first)
+                e.policy |= vault::kPolicyAlways;
+        }
+        if (auto committed = commit(std::move(next)); !committed) // entry is gone with the old index
+            return std::unexpected(committed.error());
+        m_decision = "always";
+    }
     return {};
+}
+
+// Single sign-on on or off (SSO4): on only after B.QS's confirmation prompt, off at once. The switch is the
+// vault header's flag, under the FileMAC: only the core writes it. The marks stay.
+Result<ByteView> Core::sso(const proto::Peer &peer, const proto::Header &h, const proto::SsoRequest &r)
+{
+    if (r.on && !m_vault.sso) {
+        auto answer = m_prompter->ask(proto::ConfirmSsoPrompt{ peer.exe });
+        if (!answer)
+            return std::unexpected(answer.error());
+        if (std::get<proto::Consent>(*answer) == proto::Consent::Deny)
+            return fail(Errc::Policy);
+    }
+    if (r.on != m_vault.sso) {
+        vault::Vault next = m_vault;
+        next.sso = r.on;
+        if (auto committed = commit(std::move(next)); !committed)
+            return std::unexpected(committed.error());
+    }
+    return proto::encodeReply(m_reply.span(), proto::Op::Sso, h.id, proto::EmptyReply{});
 }
 
 Result<ByteView> Core::status(const proto::Header &h)
@@ -239,10 +419,12 @@ Result<ByteView> Core::status(const proto::Header &h)
     if (!locked()) {
         for (const vault::Recipient &r : m_vault.recipients)
             s.custodies.push_back(r.type);
+        s.sso = m_vault.sso;
     } else if (auto file = vault::readVaultFile(m_dir)) {
         if (auto outer = vault::readOuter(*file)) {
             for (const vault::Recipient &r : outer->recipients)
                 s.custodies.push_back(r.type);
+            s.sso = (outer->header.flags & vault::kFlagSso) != 0;
         }
     }
     return proto::encodeReply(m_reply.span(), proto::Op::Status, h.id, s);
@@ -262,14 +444,20 @@ Result<ByteView> Core::store(const proto::Peer &peer, const proto::Header &h, co
 
     vault::Vault next = m_vault;
     if (r.replace) {
+        // The replaced entry's mark stays (S5): libsecret stores with replace, so a password saved again would
+        // otherwise drop the user's "always".
         std::erase_if(next.entries, [&](const vault::Entry &old) {
-            return old.owner == e.owner && old.collection == e.collection
+            const bool same = old.owner == e.owner && old.collection == e.collection
                     && sameAttributes(old.attributes, e.attributes);
+            if (same)
+                e.policy |= old.policy & vault::kPolicyAlways;
+            return same;
         });
     }
     auto id = vault::putSecret(next, master(), std::move(e), r.value);
     if (!id)
         return std::unexpected(id.error());
+    m_storedId = *id;
     if (auto committed = commit(std::move(next)); !committed)
         return std::unexpected(committed.error());
     return proto::encodeReply(m_reply.span(), proto::Op::Store, h.id, proto::StoreReply{ *id });
@@ -376,6 +564,61 @@ Result<ByteView> Core::derive(const proto::Peer &peer, const proto::Header &h, c
         return std::unexpected(key.error());
     crypto::hkdf(key->span(), value->span(), {}, r.info);
     return proto::encodeReply(m_reply.span(), proto::Op::Derive, h.id, proto::DeriveReply{ key->span() });
+}
+
+namespace {
+
+const char *askKindName(proto::AskKind kind)
+{
+    switch (kind) {
+    case proto::AskKind::Secret:
+        return "secret";
+    case proto::AskKind::NewSecret:
+        return "new-secret";
+    case proto::AskKind::Text:
+        return "text";
+    case proto::AskKind::Confirm:
+        return "confirm";
+    case proto::AskKind::Message:
+        return "message";
+    }
+    return "?";
+}
+
+} // namespace
+
+// Another program's question (askpass, pinentry): B.QS shows it with the requester the broker found above
+// the program's text; the answer goes back and nothing is kept. Needs no vault: it works before
+// enrolment and while locked. The audit line names the programs, never the text or the answer's bytes.
+Result<ByteView> Core::ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r)
+{
+    const proto::AskPrompt prompt{
+        peer.exe,   peer.parent.exe, peer.parent.name, peer.grandparent.exe, peer.grandparent.name,
+        r.reported, r.kind,          r.title,          r.description,        r.prompt,
+        r.ok,       r.cancel
+    };
+    auto answer = m_prompter->ask(prompt);
+    Result<ByteView> reply = fail(Errc::Policy);
+    if (!answer) {
+        reply = std::unexpected(answer.error());
+    } else {
+        const auto &a = std::get<proto::UnlockAnswer>(*answer);
+        const bool takesInput = r.kind == proto::AskKind::Secret || r.kind == proto::AskKind::NewSecret
+                || r.kind == proto::AskKind::Text;
+        if (!a.cancelled && !takesInput && !a.pin.empty())
+            reply = fail(Errc::Malformed); // B.QS answered a confirmation with bytes
+        else
+            reply = proto::encodeReply(m_reply.span(), proto::Op::Ask, h.id,
+                                       proto::AskReply{ !a.cancelled, a.cancelled ? ByteView{} : a.pin });
+        m_prompter->wipe();
+        audit::event("ask",
+                     { { "exe", peer.exe },
+                       { "requester", peer.parent.exe.empty() ? "-" : peer.parent.exe },
+                       { "starter", peer.grandparent.exe.empty() ? "-" : peer.grandparent.exe },
+                       { "kind", askKindName(r.kind) },
+                       { "answer", a.cancelled ? "no" : "yes" } });
+    }
+    return reply;
 }
 
 // E1: only when there is no vault yet.

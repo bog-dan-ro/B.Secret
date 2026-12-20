@@ -250,7 +250,7 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     longer.push_back(0);
     CHECK_FALSE(decodeRequest(longer));
     Bytes unknown = label;
-    unknown[0] = 13;
+    unknown[0] = 17;
     CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
 
     // Replies: Item answers with one item, Update and Unlock with nothing.
@@ -271,6 +271,112 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     }
     CHECK(encodeReply(buffer(), Op::Item, 1, EmptyReply{}).error().code == Errc::Malformed);
     CHECK(encodeReply(buffer(), Op::Update, 1, ItemReply{ info }).error().code == Errc::Malformed);
+}
+
+TEST_CASE("Ask (askpass, pinentry): request and reply bytes, round trips, bounds")
+{
+    const AskRequest ask{ AskKind::Secret, "t", "Enter passphrase for key:", "PIN:", "_OK", "No", "process 7" };
+    const auto r = std::get<AskRequest>(roundTrip(ask));
+    CHECK(r.kind == AskKind::Secret);
+    CHECK(r.title == "t");
+    CHECK(r.description == "Enter passphrase for key:");
+    CHECK(r.prompt == "PIN:");
+    CHECK(r.ok == "_OK");
+    CHECK(r.cancel == "No");
+    CHECK(r.reported == "process 7");
+    CHECK(encoded(encodeRequest(buffer(), 1, AskRequest{ AskKind::Confirm, {}, "d", {}, {}, {}, {} }))
+          == hex("0d00 0000 01000000 04 00 0100 64 00 00 00 00"));
+    roundTrip(AskRequest{ AskKind::Message, {}, std::string(kMaxAskText, 'd'), {}, {}, {}, {} });
+    CHECK_FALSE(encodeRequest(buffer(), 1,
+                              AskRequest{ AskKind::Message, {}, std::string(kMaxAskText + 1, 'd'), {}, {}, {}, {} }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, AskRequest{ static_cast<AskKind>(0), {}, {}, {}, {}, {}, {} }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, AskRequest{ static_cast<AskKind>(6), {}, {}, {}, {}, {}, {} }));
+    Bytes kind = encoded(encodeRequest(buffer(), 1, AskRequest{ AskKind::Text, {}, {}, {}, {}, {}, {} }));
+    checkTruncations(kind, decodeRequest);
+    kind[kHeaderSize] = 6;
+    CHECK_FALSE(decodeRequest(kind));
+
+    auto reply = [](const AskReply &a) {
+        const ByteView bytes = keep(encoded(encodeReply(buffer(), Op::Ask, 3, a)));
+        auto d = decodeReply(bytes);
+        REQUIRE(d);
+        return std::get<AskReply>(d->body);
+    };
+    const auto yes = reply(AskReply{ true, view("secret") });
+    CHECK(yes.yes);
+    CHECK(text(yes.value) == "secret");
+    CHECK(reply(AskReply{ true, {} }).yes); // a confirmation: yes, no bytes
+    CHECK_FALSE(reply(AskReply{ false, {} }).yes);
+    CHECK(reply(AskReply{ true, Bytes(kMaxAskAnswer, 'x') }).value.size() == kMaxAskAnswer);
+    CHECK_FALSE(encodeReply(buffer(), Op::Ask, 1, AskReply{ true, Bytes(kMaxAskAnswer + 1, 'x') }));
+    CHECK_FALSE(encodeReply(buffer(), Op::Ask, 1, AskReply{ false, view("x") })); // no bytes with a no
+    Bytes no = encoded(encodeReply(buffer(), Op::Ask, 1, AskReply{ true, view("x") }));
+    no[kHeaderSize + 5] = 0; // yes -> no, with the byte still there
+    CHECK_FALSE(decodeReply(no));
+}
+
+TEST_CASE("Forward carries the peer's parent and grandparent; the Ask prompt and its answer")
+{
+    const Bytes request = encoded(encodeRequest(buffer(), 5, StatusRequest{}));
+    const Bytes owner = { 'e', 'x', 'e', ':', '/', 'b' };
+    Forward f{ 1, { owner, "/b", 1, 1000, 0, { "/usr/bin/ssh-add", "ssh-add" }, { "", "gpg-agent" } }, request };
+    const Bytes forward = encoded(encodeForward(buffer(), f)); // the decoded views point into it
+    auto d = decodeForward(forward);
+    REQUIRE(d);
+    CHECK(d->peer.parent.exe == "/usr/bin/ssh-add");
+    CHECK(d->peer.parent.name == "ssh-add");
+    CHECK(d->peer.grandparent.exe.empty());
+    CHECK(d->peer.grandparent.name == "gpg-agent");
+    // The largest peer still fits a Forward with the largest client message.
+    const std::string maxExe(kMaxExe, 'x'), maxName(kMaxProcessName, 'n');
+    const Bytes maxOwner(255, 'o'), maxMessage(kMaxMessage, 0);
+    Forward biggest{ 1, { maxOwner, maxExe, 0, 0, 0, { maxExe, maxName }, { maxExe, maxName } }, maxMessage };
+    CHECK(decodeForward(encoded(encodeForward(buffer(), biggest))));
+    Forward bad = f;
+    const std::string longName(kMaxProcessName + 1, 'n');
+    bad.peer.parent.name = longName;
+    CHECK_FALSE(encodeForward(buffer(), bad));
+
+    const AskPrompt ask{ "/usr/bin/bsecret-askpass",
+                         "/usr/bin/ssh-add",
+                         "ssh-add",
+                         "/usr/bin/bash",
+                         "bash",
+                         "",
+                         AskKind::NewSecret,
+                         "title",
+                         "Enter a passphrase",
+                         "Passphrase:",
+                         "Take it",
+                         "No" };
+    const Bytes wire = encoded(encodePrompt(buffer(), 9, ask));
+    auto p = decodePrompt(wire);
+    REQUIRE(p);
+    const auto &a = std::get<AskPrompt>(p->prompt);
+    CHECK(p->header.type == kAskPrompt);
+    CHECK(a.exe == "/usr/bin/bsecret-askpass");
+    CHECK(a.requester == "/usr/bin/ssh-add");
+    CHECK(a.starter == "/usr/bin/bash");
+    CHECK(a.starterName == "bash");
+    CHECK(a.kind == AskKind::NewSecret);
+    CHECK(a.ok == "Take it");
+    checkTruncations(wire, decodePrompt);
+    AskPrompt noExe = ask;
+    noExe.exe = {};
+    CHECK_FALSE(encodePrompt(buffer(), 9, noExe));
+
+    // An Ask is answered like an unlock, with 0..kMaxAskAnswer bytes; the other prompts keep 1..kMaxPin.
+    for (size_t n : { size_t{ 0 }, size_t{ 1 }, kMaxPin + 1, kMaxAskAnswer }) {
+        const Bytes pin(n, 'p');
+        const Bytes bytes = encoded(encodeAnswer(buffer(), kAskPrompt, 9, UnlockAnswer{ false, pin }));
+        auto answer = decodeAnswer(bytes);
+        REQUIRE(answer);
+        CHECK(std::get<UnlockAnswer>(answer->answer).pin.size() == n);
+    }
+    CHECK_FALSE(encodeAnswer(buffer(), kAskPrompt, 9, UnlockAnswer{ false, Bytes(kMaxAskAnswer + 1, 'p') }));
+    CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 9, UnlockAnswer{ false, {} }));
+    CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 9, UnlockAnswer{ false, Bytes(kMaxPin + 1, 'p') }));
+    CHECK_FALSE(encodeAnswer(buffer(), kAskPrompt, 9, Consent::AllowOnce)); // not a Consent
 }
 
 TEST_CASE("Counts beyond the message are refused before anything is allocated")
@@ -390,11 +496,16 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, view(longPin) }));
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, {} }));
     CHECK_FALSE(encodeAnswerError(buffer(), kStateNote, 1, { Errc::Policy })); // a note has no answer
-    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 4, static_cast<Consent>(3)));
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 4, static_cast<Consent>(4)));
+    CHECK_FALSE(
+            encodeAnswer(buffer(), kConfirmEnrolPrompt, 4, Consent::AllowAlways)); // "always" is the Consent prompt's
     CHECK_FALSE(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", -2 }));
     Bytes consent = encoded(encodeAnswer(buffer(), kConsentPrompt, 4, Consent::AllowOnce));
-    consent.back() = 3;
+    consent.back() = 4;
     CHECK_FALSE(decodeAnswer(consent));
+    Bytes enrolAlways = encoded(encodeAnswer(buffer(), kConfirmEnrolPrompt, 4, Consent::AllowOnce));
+    enrolAlways.back() = 3;
+    CHECK_FALSE(decodeAnswer(enrolAlways));
     Bytes tries = encoded(encodePrompt(buffer(), 1, UnlockPrompt{ 1, "", 0 }));
     tries[tries.size() - 2] = 0xfe; // -2
     tries[tries.size() - 1] = 0xff;
@@ -475,4 +586,219 @@ TEST_CASE("Enrolment prompts and their answers; an answer must fit its prompt")
     CHECK_FALSE(encodeAnswer(buffer(), kNewSecretPrompt, 1, Consent::AllowOnce)); // a secret is due
     CHECK_FALSE(encodeAnswer(buffer(), kShowSecretPrompt, 1, UnlockAnswer{})); // a yes/no is due
     CHECK_FALSE(encodeAnswer(buffer(), kStateNote, 1, Consent::AllowOnce));
+}
+
+TEST_CASE("SSH agent ops (the broker's agent socket): bytes, round trips, bounds")
+{
+    SshSignRequest sign;
+    sign.key = view("k");
+    sign.data = view("d");
+    sign.flags = 2;
+    sign.hostKey = view("h");
+    sign.sessionId = view("s");
+    sign.bindSignature = view("g");
+    sign.destination = "x";
+    sign.knownHosts = { "n" };
+    const Bytes bytes = encoded(encodeRequest(buffer(), 1, sign));
+    CHECK(bytes == hex("0f00 0000 01000000 0100 6b 0100 64 02000000 0100 68 01 73 0100 67 01 78 01 0100 6e"));
+    checkTruncations(bytes, decodeRequest);
+    const auto back = std::get<SshSignRequest>(roundTrip(sign));
+    CHECK(text(back.key) == "k");
+    CHECK(back.flags == 2);
+    CHECK(back.destination == "x");
+    REQUIRE(back.knownHosts.size() == 1);
+    CHECK(back.knownHosts[0] == "n");
+    CHECK(encoded(encodeRequest(buffer(), 1, SshIdentitiesRequest{})) == hex("0e00 0000 01000000"));
+    CHECK(std::holds_alternative<SshIdentitiesRequest>(roundTrip(SshIdentitiesRequest{})));
+
+    // Every bound, on both sides.
+    const Bytes big(kMaxSshBlob + 1, 'x'), bigData(kMaxSshData + 1, 'x'), bigId(kMaxSshSessionId + 1, 'x');
+    const std::string bigField(kMaxKnownHostsField + 1, 'x');
+    for (int which = 0; which < 6; ++which) {
+        SshSignRequest r = sign;
+        if (which == 0)
+            r.key = big;
+        else if (which == 1)
+            r.data = bigData;
+        else if (which == 2)
+            r.hostKey = big;
+        else if (which == 3)
+            r.sessionId = bigId;
+        else if (which == 4)
+            r.knownHosts = std::vector<std::string_view>(kMaxKnownHosts + 1, "n");
+        else
+            r.knownHosts = { bigField };
+        CHECK_FALSE(encodeRequest(buffer(), 1, r));
+    }
+    SshSignRequest most = sign; // requests are views: the bytes live here
+    const Bytes mostKey(kMaxSshBlob, 'k'), mostData(kMaxSshData, 'd'), mostId(kMaxSshSessionId, 's');
+    most.key = mostKey;
+    most.data = mostData;
+    most.sessionId = mostId;
+    most.knownHosts = std::vector<std::string_view>(kMaxKnownHosts, std::string_view(bigField).substr(1));
+    roundTrip(most);
+    Bytes overCount = bytes; // the known_hosts count, raised over the limit
+    overCount[overCount.size() - 4] = kMaxKnownHosts + 1;
+    CHECK_FALSE(decodeRequest(overCount));
+
+    // Replies.
+    const Bytes blob = hex("00000013 65636473612d736861322d6e69737470333834");
+    SshIdentitiesReply keys{ { { blob, "PIV AUTH" } } };
+    const ByteView keyBytes = keep(encoded(encodeReply(buffer(), Op::SshIdentities, 2, keys)));
+    auto decodedKeys = decodeReply(keyBytes);
+    REQUIRE(decodedKeys);
+    const auto &got = std::get<SshIdentitiesReply>(decodedKeys->body);
+    REQUIRE(got.keys.size() == 1);
+    CHECK(copy(got.keys[0].blob) == blob);
+    CHECK(got.keys[0].comment == "PIV AUTH");
+    CHECK(encodeReply(buffer(), Op::SshIdentities, 2, SshIdentitiesReply{}));
+    CHECK_FALSE(encodeReply(buffer(), Op::SshIdentities, 2,
+                            SshIdentitiesReply{ std::vector<SshKey>(kMaxSshKeys + 1, { blob, "x" }) }));
+    const ByteView sigBytes = keep(encoded(encodeReply(buffer(), Op::SshSign, 3, SshSignReply{ view("sig") })));
+    auto decodedSig = decodeReply(sigBytes);
+    REQUIRE(decodedSig);
+    CHECK(text(std::get<SshSignReply>(decodedSig->body).signature) == "sig");
+    CHECK_FALSE(encodeReply(buffer(), Op::SshSign, 3, SshSignReply{ big }));
+    CHECK_FALSE(encodeReply(buffer(), Op::SshSign, 3, EmptyReply{})); // the body must be the op's
+}
+
+TEST_CASE("SSH sign prompt and its answer: consent and PIN, bounds")
+{
+    const SshSignPrompt p{ "/usr/bin/ssh", "/usr/bin/bash", "bash", "bogdan", "blade",
+                           "SHA256:abc",   "PIV AUTH",      true,   4,        true };
+    const ByteView bytes = keep(encoded(encodePrompt(buffer(), 5, p)));
+    auto decoded = decodePrompt(bytes);
+    REQUIRE(decoded);
+    CHECK(decoded->header.type == kSshSignPrompt);
+    const auto &q = std::get<SshSignPrompt>(decoded->prompt);
+    CHECK(q.exe == "/usr/bin/ssh");
+    CHECK(q.starterName == "bash");
+    CHECK(q.user == "bogdan");
+    CHECK(q.host == "blade");
+    CHECK(q.fingerprint == "SHA256:abc");
+    CHECK(q.key == "PIV AUTH");
+    CHECK(q.askPin);
+    CHECK(q.tries == 4);
+    CHECK(q.untilLock);
+    checkTruncations(copy(bytes), decodePrompt);
+    SshSignPrompt noFingerprint = p;
+    noFingerprint.fingerprint = "";
+    CHECK_FALSE(encodePrompt(buffer(), 5, noFingerprint));
+    SshSignPrompt badTries = p;
+    badTries.tries = -2;
+    CHECK_FALSE(encodePrompt(buffer(), 5, badTries));
+    CHECK_FALSE(takesSecret(kSshSignPrompt));
+
+    const ByteView answer = keep(
+            encoded(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowUntilLock, view("123456") })));
+    auto a = decodeAnswer(answer);
+    REQUIRE(a);
+    const auto &ssh = std::get<SshAnswer>(a->answer);
+    CHECK(ssh.consent == Consent::AllowUntilLock);
+    CHECK(text(ssh.pin) == "123456");
+    CHECK(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowOnce, {} })); // the PIN kept
+    CHECK_FALSE(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::Deny, view("123456") }));
+    CHECK_FALSE(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowOnce, Bytes(kMaxPin + 1, '1') }));
+    CHECK_FALSE(encodeAnswer(buffer(), kSshSignPrompt, 5, Consent::AllowOnce)); // the answer must fit the prompt
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 5, SshAnswer{ Consent::AllowOnce, {} }));
+    Bytes denyWithPin = encoded(encodeAnswer(buffer(), kSshSignPrompt, 5, SshAnswer{ Consent::AllowOnce, view("1") }));
+    denyWithPin[kHeaderSize + 5] = 0; // the consent byte after the status: Deny, still with a PIN
+    CHECK_FALSE(decodeAnswer(denyWithPin));
+    auto refused = decodeAnswer(keep(encoded(encodeAnswerError(buffer(), kSshSignPrompt, 5, { Errc::Policy }))));
+    REQUIRE(refused);
+    CHECK(std::get<SshAnswer>(refused->answer).consent == Consent::Deny);
+}
+
+TEST_CASE("Single sign-on: Sso op, Status flag, the peer's inode and check, Launch, ConfirmSso, always")
+{
+    // Sso: type 16, on u8; Status ends with sso u8.
+    CHECK(encoded(encodeRequest(buffer(), 1, SsoRequest{ true })) == hex("1000 0000 01000000 01"));
+    CHECK(std::get<SsoRequest>(roundTrip(SsoRequest{ false })).on == false);
+    Bytes on = encoded(encodeRequest(buffer(), 1, SsoRequest{ true }));
+    on.back() = 2;
+    CHECK(decodeRequest(on).error().code == Errc::Malformed);
+    checkTruncations(encoded(encodeRequest(buffer(), 1, SsoRequest{ true })), decodeRequest);
+    CHECK(encoded(encodeReply(buffer(), Op::Sso, 1, EmptyReply{})) == hex("1080 0000 01000000 00 00000000"));
+    CHECK_FALSE(encodeReply(buffer(), Op::Sso, 1, StatusReply{}));
+    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ false, { 4 }, true }));
+    CHECK(status == hex("0180 0000 01000000 00 00000000 00 01 0400 01"));
+    auto s = decodeReply(status);
+    REQUIRE(s);
+    CHECK(std::get<StatusReply>(s->body).sso);
+    Bytes badStatus = status;
+    badStatus.back() = 2;
+    CHECK_FALSE(decodeReply(badStatus));
+
+    // Forward: inode u64 and the check u8 after the cgroup id.
+    const Bytes request = encoded(encodeRequest(buffer(), 5, GetRequest{ someId() }));
+    const Bytes owner = { 'e', 'x', 'e', ':', '/', 'b' };
+    Forward f{ 1, { owner, "/b", 1, 2, 3, {}, {}, 0x0102030405060708, identity::Clean::Traced }, request };
+    const Bytes wire = encoded(encodeForward(buffer(), f));
+    CHECK(copy(ByteView(wire).subspan(kHeaderSize + 1 + 6 + 2 + 2 + 4 + 4 + 8, 9)) == hex("0807060504030201 03"));
+    auto d = decodeForward(wire);
+    REQUIRE(d);
+    CHECK(d->peer.inode == 0x0102030405060708);
+    CHECK(d->peer.sso == identity::Clean::Traced);
+    CHECK(decodeForward(encoded(encodeForward(buffer(), { 1, { owner, "/b" }, request })))->peer.sso
+          == identity::Clean::NotChecked);
+    Bytes badCheck = wire;
+    badCheck[kHeaderSize + 1 + 6 + 2 + 2 + 4 + 4 + 8 + 8] = static_cast<uint8_t>(identity::kLastClean) + 1;
+    CHECK_FALSE(decodeForward(badCheck));
+    f.peer.sso = static_cast<identity::Clean>(static_cast<uint8_t>(identity::kLastClean) + 1);
+    CHECK_FALSE(encodeForward(buffer(), f));
+    for (identity::Clean c : { identity::Clean::Yes, identity::Clean::NotChecked, identity::Clean::Mapping,
+                               identity::Clean::Traced, identity::Clean::Yama, identity::Clean::Unreadable })
+        CHECK(identity::cleanName(c) != "?");
+
+    // The Consent prompt's "always" flag, and its answer 3.
+    const Bytes consent = encoded(encodePrompt(buffer(), 2, ConsentPrompt{ "/a", "l", 4, true }));
+    CHECK(consent == hex("0102 0000 02000000 0200 2f61 0100 6c 04 01"));
+    auto c = decodePrompt(consent);
+    REQUIRE(c);
+    CHECK(std::get<ConsentPrompt>(c->prompt).always);
+    Bytes badAlways = consent;
+    badAlways.back() = 2;
+    CHECK_FALSE(decodePrompt(badAlways));
+    auto a = decodeAnswer(encoded(encodeAnswer(buffer(), kConsentPrompt, 2, Consent::AllowAlways)));
+    REQUIRE(a);
+    CHECK(std::get<Consent>(a->answer) == Consent::AllowAlways);
+
+    // Launch: inode u64 -> the program, str16 (empty: none); nothing drawn.
+    const Bytes query = encoded(encodePrompt(buffer(), 9, LaunchQuery{ 0x1122 }));
+    CHECK(query == hex("0802 0000 09000000 2211000000000000"));
+    auto q = decodePrompt(query);
+    REQUIRE(q);
+    CHECK(std::get<LaunchQuery>(q->prompt).inode == 0x1122);
+    checkTruncations(query, decodePrompt);
+    const Bytes answer = encoded(encodeAnswer(buffer(), kLaunchQuery, 9, LaunchAnswer{ "/usr/bin/balsa" }));
+    Bytes expected = hex("0882 0000 09000000 00 00000000 0e00");
+    for (char ch : std::string_view("/usr/bin/balsa"))
+        expected.push_back(static_cast<uint8_t>(ch));
+    CHECK(answer == expected);
+    auto la = decodeAnswer(answer);
+    REQUIRE(la);
+    CHECK(std::get<LaunchAnswer>(la->answer).program == "/usr/bin/balsa");
+    checkTruncations(answer, decodeAnswer);
+    CHECK(std::get<LaunchAnswer>(decodeAnswer(encoded(encodeAnswer(buffer(), kLaunchQuery, 9, LaunchAnswer{})))->answer)
+                  .program.empty());
+    const std::string tooLong(kMaxProgram + 1, 'p');
+    CHECK_FALSE(encodeAnswer(buffer(), kLaunchQuery, 9, LaunchAnswer{ tooLong }));
+    Bytes longAnswer = hex("0882 0000 09000000 00 00000000 0110");
+    longAnswer.resize(longAnswer.size() + kMaxProgram + 1, 'p');
+    CHECK_FALSE(decodeAnswer(longAnswer));
+    CHECK_FALSE(encodeAnswer(buffer(), kLaunchQuery, 9, Consent::AllowOnce)); // a Launch takes a LaunchAnswer
+    CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 9, LaunchAnswer{ "/x" }));
+    auto refused = decodeAnswer(encoded(encodeAnswerError(buffer(), kLaunchQuery, 9, { Errc::Policy })));
+    REQUIRE(refused);
+    CHECK(refused->status);
+    CHECK(std::get<LaunchAnswer>(refused->answer).program.empty());
+
+    // ConfirmSso: exe str16, answered with a Consent up to "until lock" (anything but Deny = yes).
+    const Bytes confirm = encoded(encodePrompt(buffer(), 4, ConfirmSsoPrompt{ "/usr/bin/bsecret" }));
+    auto cs = decodePrompt(confirm);
+    REQUIRE(cs);
+    CHECK(std::get<ConfirmSsoPrompt>(cs->prompt).exe == "/usr/bin/bsecret");
+    checkTruncations(confirm, decodePrompt);
+    CHECK(decodeAnswer(encoded(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowOnce))));
+    CHECK_FALSE(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowAlways));
 }

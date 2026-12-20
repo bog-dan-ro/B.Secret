@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // bsecret-core: started by B.QS with the prompt channel as fd 3 (decision 6). Opens the vault directory
 // ($XDG_DATA_HOME/bsecret), spawns bsecretd from its own directory with fd 3 = the core channel and an
-// environment cut down to what the broker needs, then answers the broker's Forwards one at a time.
-// Ends when B.QS closes the prompt channel or the broker exits.
+// environment cut down to what the broker needs, confines itself (Confine.hpp), then answers the
+// broker's Forwards one at a time. Ends when B.QS closes the prompt channel or the broker exits.
+#include "Confine.hpp"
 #include "Core.hpp"
+#include "base/Audit.hpp"
+#include "crypto/Crypto.hpp"
 #include "custody/piv/PcscTransport.hpp"
 
 #include <cerrno>
@@ -57,7 +60,8 @@ std::string vaultDir()
 std::vector<std::string> brokerEnvironment()
 {
     static constexpr const char *kKeep[] = {
-        "HOME=", "XDG_RUNTIME_DIR=", "XDG_DATA_HOME=", "XDG_STATE_HOME=", "DBUS_SESSION_BUS_ADDRESS=", "LANG=", "LC_"
+        "HOME=", "XDG_RUNTIME_DIR=", "XDG_DATA_HOME=",    "XDG_STATE_HOME=", "DBUS_SESSION_BUS_ADDRESS=", "LANG=",
+        "LC_",   "BSECRET_AUDIT=",   "BSECRET_SSH_AGENT="
     };
     std::vector<std::string> env;
     for (char **e = environ; *e; ++e) {
@@ -108,8 +112,12 @@ int serve(core::Core &core, int broker, int brokerPidfd)
         return fatal("receive buffer", rx.error());
     pollfd fds[] = { { broker, POLLIN, 0 }, { kPromptFd, 0, 0 }, { brokerPidfd, POLLIN, 0 } };
     for (;;) {
-        if (poll(fds, 3, -1) < 0) {
-            if (errno == EINTR)
+        // Opened by the card: look at it before each request and every second while waiting (lock on removal).
+        const int ready = poll(fds, 3, core.watchingCard() ? core::Core::kCardCheckMs : -1);
+        const int error = errno;
+        core.checkCard();
+        if (ready < 0) {
+            if (error == EINTR)
                 continue;
             return 1;
         }
@@ -130,13 +138,13 @@ int serve(core::Core &core, int broker, int brokerPidfd)
         if (n <= 0)
             return 1;
         if (msg.msg_flags & MSG_TRUNC) {
-            std::fputs("bsecret-core: oversized message from the broker\n", stderr);
+            audit::event("refused", { { "reason", "oversized-forward" } });
             continue;
         }
         const auto back = core.handleForward(ByteView(rx->data(), static_cast<size_t>(n)));
         wipe(rx->span().first(static_cast<size_t>(n)));
         if (!back) {
-            std::fputs("bsecret-core: malformed Forward from the broker\n", stderr);
+            audit::event("refused", { { "reason", "malformed-forward" } });
             continue;
         }
         const bool sent = send(broker, back->data(), back->size(), MSG_NOSIGNAL) == static_cast<ssize_t>(back->size());
@@ -144,6 +152,14 @@ int serve(core::Core &core, int broker, int brokerPidfd)
         if (!sent)
             return 1;
     }
+}
+
+std::string joined(const std::vector<std::string> &words)
+{
+    std::string out;
+    for (const std::string &w : words)
+        out += (out.empty() ? "" : ",") + w;
+    return out.empty() ? "-" : out;
 }
 
 } // namespace
@@ -157,6 +173,14 @@ int main()
         return 2;
     }
     fcntl(kPromptFd, F_SETFD, FD_CLOEXEC);
+    if (chdir("/") != 0) // no inherited working directory
+        return fatal("chdir", { Errc::System, errno });
+    setenv("TSS2_LOG", "all+none", 1); // a planted vault cannot fill the log through the TSS
+    if (!crypto::init()) {
+        std::fputs("bsecret-core: libsodium or libcrypto cannot be initialised\n", stderr);
+        return 1;
+    }
+    audit::open("bsecret-core");
     const std::string dir = vaultDir();
     if (dir.empty()) {
         std::fputs("bsecret-core: neither XDG_DATA_HOME nor HOME is set\n", stderr);
@@ -185,6 +209,24 @@ int main()
     if (!pid)
         return fatal("spawning bsecretd", pid.error());
     const Fd pidfd(static_cast<int>(syscall(SYS_pidfd_open, *pid, 0)));
+
+    // After the broker's spawn (it must not be exec'd inside our user namespace), before the first request.
+    core::Policy policy;
+    policy.vaultDir = dir;
+#ifdef BSECRET_HAVE_TPM
+    policy.tpm = true;
+#endif
+    auto confined = core::confine(policy);
+    if (!confined) {
+        audit::event("start",
+                     { { "result", audit::errorName(confined.error().code) },
+                       { "detail", std::to_string(confined.error().detail) } });
+        brokerFd.reset();
+        waitpid(*pid, nullptr, 0);
+        return fatal("confinement", confined.error());
+    }
+    audit::event("start", { { "applied", joined(confined->applied) }, { "missing", joined(confined->missing) } });
+
     const int status = pidfd ? serve(**core, brokerFd.get(), pidfd.get()) : 1;
     brokerFd.reset(); // the broker sees its channel close and exits
     waitpid(*pid, nullptr, 0);

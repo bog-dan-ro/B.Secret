@@ -28,8 +28,11 @@ constexpr const char *kUsage = R"(usage:
   bsecret hmac ID < data
   bsecret derive ID LENGTH [INFO]
   bsecret lock
+  bsecret sso on|off
 The vault is opened, and every release confirmed, in prompts that B.QS draws.
 Enrolment adds the recipients in the order given; SLOT is a retired PIV slot, 82 to 95 (hex).
+Single sign-on (sso): while on, a program B.QS started from the applications menu gets the secrets you
+allowed it "always" without a prompt, if nothing tampers with it. Turning it on asks you in B.QS.
 )";
 
 int usage()
@@ -102,22 +105,6 @@ bool writeAll(ByteView b)
         b = b.subspan(static_cast<size_t>(n));
     }
     return true;
-}
-
-std::string_view custodyName(uint16_t type)
-{
-    switch (type) {
-    case kCustodyPiv:
-        return "card";
-    case kCustodyTpm:
-        return "tpm";
-    case kCustodyPassphrase:
-        return "passphrase";
-    case kCustodyRecovery:
-        return "recovery";
-    default:
-        return "other";
-    }
 }
 
 // Options and NAME=VALUE attributes after the command.
@@ -201,6 +188,8 @@ int run(const std::string_view command, const Args &a)
         for (uint16_t type : s.custodies)
             std::printf(" %.*s", static_cast<int>(custodyName(type).size()), custodyName(type).data());
         std::puts(s.custodies.empty() ? " none (no vault yet: bsecret enrol)" : "");
+        if (!s.custodies.empty())
+            std::printf("single sign-on: %s\n", s.sso ? "on" : "off");
         return 0;
     }
     if (command == "enrol") {
@@ -243,6 +232,11 @@ int run(const std::string_view command, const Args &a)
     }
     if (command == "lock")
         return checked(call(LockRequest{})).value_or(0);
+    if (command == "sso") {
+        if (a.words.size() != 1 || (a.words[0] != "on" && a.words[0] != "off"))
+            return usage();
+        return checked(call(SsoRequest{ a.words[0] == "on" })).value_or(0);
+    }
 
     // The rest name an entry.
     if (a.words.empty())

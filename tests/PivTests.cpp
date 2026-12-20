@@ -292,3 +292,106 @@ TEST_CASE("Recorded unwrap session, tampered: another vault id, or a changed car
     CHECK(piv::unwrap(changed, r.pin.span(), 5, r.recipient, r.id).error().code == Errc::AuthFailed);
     checkReplayed(changed);
 }
+
+namespace {
+
+// 00 87 14 9A 36 7C 34 82 00 81 30 <digest> 00: GENERAL AUTHENTICATE signing a SHA-384 digest with 9A.
+Bytes signCommand(ByteView digest)
+{
+    Bytes ga = hex("0087149a36 7c34 8200 8130");
+    ga.insert(ga.end(), digest.begin(), digest.end());
+    ga.push_back(0x00);
+    return ga;
+}
+
+std::array<uint8_t, crypto::kSha384Size> digestOf(std::string_view message)
+{
+    std::array<uint8_t, crypto::kSha384Size> d;
+    crypto::sha384(d, view(message));
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("Recorded slot-9A (P-384) signature: key, tries, VERIFY, signature, reset; replayed exactly")
+{
+    const Transcript t = parseTranscript(readFile(dataDir() + "/slot9a-p384-sign.txt"));
+    ReplayTransport card(t.events);
+    auto key = piv::readAuthKey(card);
+    REQUIRE(key);
+    CHECK(Bytes(key->point.begin(), key->point.end()) == t.values.at("point"));
+    auto tries = piv::pinTries(card);
+    REQUIRE(tries);
+    CHECK(*tries == 5);
+    const Bytes &message = t.values.at("message");
+    std::array<uint8_t, crypto::kSha384Size> digest;
+    crypto::sha384(digest, message);
+    auto der = piv::signAuth(card, t.values.at("pin"), *tries, digest);
+    REQUIRE(der);
+    CHECK(*der == t.values.at("signature"));
+    CHECK(piv::pinTries(card).value_or(0) == 5); // not left verified
+    checkReplayed(card);
+}
+
+TEST_CASE("signAuth refusals: wrong PIN, counter moved, card errors, bad answers; always a reset")
+{
+    const auto d = digestOf("x");
+    const Bytes ga = signCommand(d);
+    {
+        ReplayTransport card({ open(), apdu(kSelect, "9000"), apdu(kEmptyVerify, "63c5"), apdu(kVerify123456, "63c4"),
+                               close(true) });
+        auto r = piv::signAuth(card, view("123456"), 5, d);
+        REQUIRE_FALSE(r);
+        CHECK(r.error().code == Errc::PinRefused);
+        CHECK(r.error().detail == 4);
+        checkReplayed(card);
+    }
+    {
+        ReplayTransport card({ open(), apdu(kSelect, "9000"), apdu(kEmptyVerify, "63c3"), close(true) });
+        CHECK(piv::signAuth(card, view("123456"), 5, d).error().code == Errc::Policy); // no VERIFY
+        checkReplayed(card);
+    }
+    {
+        ReplayTransport card({ open(), apdu(kSelect, "9000"), apdu(kEmptyVerify, "63c5"), apdu(kVerify123456, "9000"),
+                               apdu(ga, "6982"), close(true) });
+        auto r = piv::signAuth(card, view("123456"), 5, d);
+        CHECK(r.error().code == Errc::CardStatus);
+        CHECK(r.error().detail == 0x6982);
+        checkReplayed(card);
+    }
+    for (const char *answer : { "9000", "7c0482009000",
+                                "7c03810100"
+                                "9000",
+                                "7c0282009000" }) {
+        ReplayTransport card({ open(), apdu(kSelect, "9000"), apdu(kEmptyVerify, "63c5"), apdu(kVerify123456, "9000"),
+                               apdu(ga, answer), close(true) });
+        INFO(answer);
+        CHECK(piv::signAuth(card, view("123456"), 5, d).error().code == Errc::Malformed);
+        checkReplayed(card);
+    }
+    {
+        ReplayTransport card({ open(), apdu(kSelect, "9000"), apdu(kEmptyVerify, "6983"), close(true) });
+        CHECK(piv::signAuth(card, view("123456"), 5, d).error().code == Errc::PinBlocked);
+        checkReplayed(card);
+    }
+    ReplayTransport none({});
+    CHECK(piv::signAuth(none, view("12345"), 5, d).error().code == Errc::Malformed); // before any APDU
+    CHECK(piv::signAuth(none, view("123456789"), 5, d).error().code == Errc::Malformed);
+    CHECK(none.opened() == 0);
+}
+
+TEST_CASE("The 9A key: GET METADATA of 9A; a P-256 key there is Unsupported; retired-slot reads still refuse 9A")
+{
+    const Transcript t = parseTranscript(readFile(dataDir() + "/slot9a-p384-sign.txt"));
+    std::vector<Event> first(t.events.begin(), t.events.begin() + 4); // open, SELECT, GET METADATA 9A, close
+    ReplayTransport card(first);
+    CHECK(piv::readAuthKey(card));
+    checkReplayed(card);
+    ReplayTransport p256({ open(), apdu(kSelect, "9000"), apdu(hex("00f7009a"), "010111 9000"), close(false) });
+    auto r = piv::readAuthKey(p256);
+    REQUIRE_FALSE(r);
+    CHECK(r.error().code == Errc::Unsupported);
+    ReplayTransport none({});
+    CHECK(piv::readSlotKey(none, piv::kAuthSlot).error().code == Errc::Policy);
+    CHECK(none.opened() == 0);
+}

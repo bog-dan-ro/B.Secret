@@ -23,6 +23,17 @@ struct SlotKey
 // any other key is Unsupported.
 Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot);
 
+// The PIV AUTH key (slot 9A), which B.Secret's SSH agent signs with (handoff 05, B): as readSlotKey.
+// The vault never uses 9A; only these two functions touch it.
+constexpr uint8_t kAuthSlot = 0x9A;
+constexpr size_t kSha384Size = 48;
+Result<SlotKey> readAuthKey(ApduTransport &card);
+// Card session, always ended with a card reset: SELECT; empty VERIFY, which must still report
+// triesShown (when the PIN was typed; anything else means the PIN may have changed or someone used the
+// card); one VERIFY, never retried; GENERAL AUTHENTICATE signing digest (SHA-384) with slot 9A's P-384
+// key. The ECDSA signature as the card returns it (DER). pin: 6..8 bytes.
+Result<Bytes> signAuth(ApduTransport &card, ByteView pin, int triesShown, std::span<const uint8_t, kSha384Size> digest);
+
 // Card session (no reset): SELECT, empty VERIFY, which costs no try. The PIN tries left, for the
 // prompt; kPinVerified if another client left the card verified (the count is then unknown).
 constexpr int kPinVerified = -1;

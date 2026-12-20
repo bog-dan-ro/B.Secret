@@ -5,14 +5,23 @@
 #pragma once
 
 #include "Wire.hpp"
+#include "identity/Clean.hpp"
 
 namespace bsecret::proto {
 
 constexpr uint16_t kForward = 0x0100; // broker -> core
 constexpr uint16_t kBack = 0x0101; // core -> broker
 constexpr size_t kMaxExe = 4096;
-// A Forward carries a whole client message plus the peer.
-constexpr size_t kMaxCoreMessage = kMaxMessage + 8 * 1024;
+constexpr size_t kMaxProcessName = 64; // a comm is at most 15 bytes; room to spare
+// A Forward carries a whole client message plus the peer: up to three paths of kMaxExe each.
+constexpr size_t kMaxCoreMessage = kMaxMessage + 16 * 1024;
+
+// A process the peer descends from, as the broker found it (identity::parentOf).
+struct Ancestor
+{
+    std::string_view exe; // u16 length, 0..kMaxExe; empty: it could not be identified (none, or non-dumpable)
+    std::string_view name; // u8 length, 0..kMaxProcessName; its comm, which the process chooses itself
+};
 
 struct Peer
 {
@@ -21,6 +30,10 @@ struct Peer
     uint32_t pid = 0; // for logs only
     uint32_t uid = 0;
     uint64_t cgroupId = 0;
+    Ancestor parent{}; // who started the peer: for Ask, the program asking
+    Ancestor grandparent{}; // who started that one
+    uint64_t inode = 0; // the peer's pidfd inode: what B.QS's launch record is keyed by (single sign-on)
+    identity::Clean sso = identity::Clean::NotChecked; // the broker's single sign-on check, for a Get
 };
 
 struct Forward

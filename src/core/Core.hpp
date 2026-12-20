@@ -12,6 +12,7 @@
 #include "proto/Native.hpp"
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -35,6 +36,14 @@ public:
     bool locked() const { return m_master.size() == 0; }
     void lock();
 
+    // The lock on card removal: while the vault is open through the card, whether that card is still in its
+    // reader as it was at the unlock. Absent, taken out and put back since, or a check that fails: the vault
+    // is locked (audit "lock reason=card-removed|card-unknown"). The caller checks before each request and
+    // every kCardCheckMs while waiting.
+    static constexpr int kCardCheckMs = 1000;
+    bool watchingCard() const { return m_cardEvents.has_value(); }
+    void checkCard();
+
 private:
     Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, SecureBuffer reply,
          SecureBuffer out);
@@ -46,6 +55,9 @@ private:
     crypto::Key master() const;
     const vault::Entry *findOwn(ByteView owner, const proto::SecretId &id) const;
     Result<void> consent(const proto::Peer &peer, const vault::Entry &entry);
+    bool launched(const proto::Peer &peer);
+    void audit(proto::Op op, const proto::Peer &peer, const proto::Request &request,
+               const Result<ByteView> &reply) const;
 
     Result<ByteView> status(const proto::Header &h);
     Result<ByteView> store(const proto::Peer &peer, const proto::Header &h, const proto::StoreRequest &r);
@@ -56,7 +68,14 @@ private:
     Result<ByteView> derive(const proto::Peer &peer, const proto::Header &h, const proto::DeriveRequest &r);
     Result<ByteView> enrol(const proto::Peer &peer, const proto::Header &h, const proto::EnrolRequest &r);
     Result<ByteView> item(const proto::Peer &peer, const proto::Header &h, const proto::ItemRequest &r);
+    Result<ByteView> ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r);
     Result<ByteView> update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r);
+    Result<ByteView> sso(const proto::Peer &peer, const proto::Header &h, const proto::SsoRequest &r);
+    // B.Secret's SSH agent (Ssh.cpp): the card's key, a signature after consent. Need no vault.
+    Result<ByteView> sshIdentities(const proto::Header &h);
+    Result<ByteView> sshSign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r);
+    Result<ByteView> sign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r,
+                          std::string &target);
 
     std::string m_dir;
     Fd m_lock;
@@ -67,6 +86,16 @@ private:
     SecureBuffer m_master; // empty while locked
     vault::Vault m_vault; // the decrypted index (metadata only) while unlocked
     std::set<std::pair<Bytes, proto::SecretId>> m_grants; // consent "until lock"
+    // The card PIN while the vault is unlocked (from a card unlock, or typed for a signature then), else
+    // empty; and the SSH "until lock" grants, per program (owner) and host key.
+    SecureBuffer m_cardPin;
+    std::set<std::pair<Bytes, Bytes>> m_sshGrants;
+    std::optional<uint32_t> m_cardEvents; // while opened by the card: its reader's event count at the unlock
+    // For the request's audit line: the id a Store made, the consent decision of a Get, and why single
+    // sign-on did not release a marked entry while it was on.
+    std::optional<proto::SecretId> m_storedId;
+    const char *m_decision = nullptr;
+    const char *m_ssoReason = nullptr;
 };
 
 } // namespace bsecret::core

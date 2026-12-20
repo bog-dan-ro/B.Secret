@@ -20,18 +20,29 @@ public:
     explicit PcscTransport(std::string readerName = {}) : m_readerName(std::move(readerName)) { }
     PcscTransport(const PcscTransport &) = delete;
     PcscTransport &operator=(const PcscTransport &) = delete;
-    ~PcscTransport() override { close(true); } // a session left open is ended with a reset
+    ~PcscTransport() override
+    {
+        close(true); // a session left open is ended with a reset
+        unwatch();
+    }
 
     Result<void> open() override;
     Result<size_t> transmit(ByteView command, std::span<uint8_t> response) override;
     void close(bool reset) override;
+    // The reader's state word (SCardGetStatusChange, no wait) on a context kept open until unwatch(): about
+    // 0.15 ms on the blade, against 17 ms with a new context each time. Its high 16 bits are pcsc-lite's
+    // count of the reader's card events.
+    Result<uint32_t> presence() override;
+    void unwatch() override;
 
     // Whether the last session got an EXCLUSIVE connection.
     bool exclusive() const { return m_exclusive; }
 
 private:
     std::string m_readerName;
+    std::string m_reader; // the reader the last session used
     SCARDCONTEXT m_context = 0;
+    SCARDCONTEXT m_watch = 0;
     SCARDHANDLE m_card = 0;
     const SCARD_IO_REQUEST *m_pci = nullptr;
     bool m_transaction = false;

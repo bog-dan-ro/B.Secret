@@ -3,7 +3,9 @@
 
 #include "SecretServiceWire.hpp"
 
+#include "base/Audit.hpp"
 #include "base/SecureArena.hpp"
+#include "identity/Clean.hpp"
 #include "identity/Identity.hpp"
 #include "proto/CoreChannel.hpp"
 
@@ -48,6 +50,8 @@ struct SecretService::Call
     std::string exe;
     uint32_t pid = 0, uid = 0;
     uint64_t cgroupId = 0;
+    uint64_t inode = 0;
+    identity::Clean sso = identity::Clean::NotChecked; // checked for GetSecret(s) only (docs/sso.md)
     // The call's arguments, owned: the native requests point into them.
     std::vector<proto::SecretId> ids;
     size_t at = 0; // GetSecrets: the item being released
@@ -127,7 +131,7 @@ std::unique_ptr<SecretService> SecretService::start(sd_event *event, ToCore toCo
         const char *exe = "?";
         if (sd_bus_get_name_creds(bus, kName, SD_BUS_CREDS_EXE, &creds) >= 0)
             sd_bus_creds_get_exe(creds, &exe);
-        std::fprintf(stderr, "bsecretd: no Secret Service: %s belongs to %s (%s)\n", kName, exe, std::strerror(-r));
+        audit::event("bus-name-taken", { { "name", kName }, { "owner", exe } });
         sd_bus_creds_unref(creds);
         return nullptr;
     }
@@ -415,19 +419,28 @@ void SecretService::identified(Call &c, sd_bus_message *credentials)
         if (r >= 0)
             r = sd_bus_message_exit_container(credentials);
     }
-    if (r < 0 || fd < 0 || uid != geteuid())
+    if (r < 0 || fd < 0 || uid != geteuid()) {
+        audit::event("refused", { { "reason", "unidentifiable" }, { "via", "bus" } });
         return fail(c, kErrAccessDenied, "the caller cannot be identified");
+    }
     auto peer = identity::pidfdIdentity(Fd(fcntl(fd, F_DUPFD_CLOEXEC, 3)));
-    if (!peer || peer->uid != geteuid())
+    if (!peer || peer->uid != geteuid()) {
+        audit::event("refused", { { "reason", "unidentifiable" }, { "via", "bus" } });
         return fail(c, kErrAccessDenied, "the caller cannot be identified");
+    }
     auto owner = identity::ownerId(*peer);
-    if (!owner)
+    if (!owner) {
+        audit::event("refused", { { "reason", "owner" }, { "via", "bus" }, { "exe", peer->exe } });
         return fail(c, owner.error());
+    }
     c.owner = std::move(*owner);
     c.exe = peer->exe;
     c.pid = static_cast<uint32_t>(peer->pid);
     c.uid = peer->uid;
     c.cgroupId = peer->cgroupId;
+    c.inode = peer->inode;
+    if (c.kind == Kind::GetSecret || c.kind == Kind::GetSecrets)
+        c.sso = identity::cleanCheck(peer->pidfd.get(), peer->pid);
     c.credentials.reset();
     step(c);
 }
@@ -473,7 +486,7 @@ void SecretService::send(Call &c, const proto::Request &request)
     auto message = proto::encodeRequest(m_request, 1, request);
     if (!message)
         return fail(c, message.error());
-    const proto::Peer peer{ c.owner, c.exe, c.pid, c.uid, c.cgroupId };
+    const proto::Peer peer{ c.owner, c.exe, c.pid, c.uid, c.cgroupId, {}, {}, c.inode, c.sso };
     auto forward = proto::encodeForward(m_forward, { c.conn, peer, *message });
     if (forward)
         m_toCore(*forward);

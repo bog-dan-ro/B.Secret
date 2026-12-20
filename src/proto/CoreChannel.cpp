@@ -16,6 +16,22 @@ ByteView rest(Reader &in)
     return in.bytes(n);
 }
 
+void ancestor(SpanWriter &out, const Ancestor &a)
+{
+    if (a.exe.size() > kMaxExe || a.name.size() > kMaxProcessName)
+        return out.fail();
+    wire::str16(out, a.exe);
+    wire::str8(out, a.name);
+}
+
+Ancestor ancestor(Reader &in)
+{
+    Ancestor a{ wire::str16(in), wire::str8(in) };
+    if (a.exe.size() > kMaxExe || a.name.size() > kMaxProcessName)
+        in.fail();
+    return a;
+}
+
 Result<Header> header(Reader &in, uint16_t type, size_t size, size_t max)
 {
     if (size > max)
@@ -42,6 +58,12 @@ Result<ByteView> encodeForward(std::span<uint8_t> out, const Forward &f)
     w.u32(p.pid);
     w.u32(p.uid);
     w.u64(p.cgroupId);
+    w.u64(p.inode);
+    if (p.sso > identity::kLastClean)
+        w.fail();
+    w.u8(static_cast<uint8_t>(p.sso));
+    ancestor(w, p.parent);
+    ancestor(w, p.grandparent);
     w.bytes(f.message);
     return wire::finish(w, kMaxCoreMessage);
 }
@@ -59,7 +81,13 @@ Result<Forward> decodeForward(ByteView message)
     f.peer.pid = in.u32();
     f.peer.uid = in.u32();
     f.peer.cgroupId = in.u64();
-    if (f.peer.owner.empty() || f.peer.exe.empty() || f.peer.exe.size() > kMaxExe)
+    f.peer.inode = in.u64();
+    const uint8_t sso = in.u8();
+    f.peer.sso = static_cast<identity::Clean>(sso);
+    f.peer.parent = ancestor(in);
+    f.peer.grandparent = ancestor(in);
+    if (f.peer.owner.empty() || f.peer.exe.empty() || f.peer.exe.size() > kMaxExe
+        || sso > static_cast<uint8_t>(identity::kLastClean))
         in.fail();
     f.message = rest(in);
     if (auto ended = wire::end(in); !ended)

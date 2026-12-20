@@ -13,6 +13,8 @@ if(BSECRET_SANITIZE)
     list(JOIN BSECRET_SANITIZE "," _bsecret_sanitizers)
     add_compile_options(-fsanitize=${_bsecret_sanitizers} -fno-sanitize-recover=all -fno-omit-frame-pointer)
     add_link_options(-fsanitize=${_bsecret_sanitizers})
+    # The core's Landlock ruleset then lets it read its own /proc/<pid> (LeakSanitizer at exit).
+    add_compile_definitions(BSECRET_SANITIZED)
 endif()
 
 if(BSECRET_FUZZ)

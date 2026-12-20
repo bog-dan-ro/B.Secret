@@ -19,6 +19,8 @@ constexpr uint16_t kCustodyPiv = 2;
 constexpr uint16_t kCustodyTpm = 3;
 constexpr uint16_t kCustodyPassphrase = 4;
 constexpr uint16_t kCustodyRecovery = 5;
+// "card", "tpm", "passphrase", "recovery" or "other": for people and the audit log.
+std::string_view custodyName(uint16_t type);
 constexpr size_t kMaxEnrol = 16;
 constexpr size_t kMaxCustodyLabel = 64;
 
@@ -35,7 +37,20 @@ enum class Op : uint16_t {
     Item = 10,
     Update = 11,
     Unlock = 12,
+    Ask = 13,
+    // B.Secret's SSH agent (handoff 05, B): made by the broker from its agent socket, never accepted from a
+    // native client (the broker refuses them there: their fields are the broker's word).
+    SshIdentities = 14,
+    SshSign = 15,
+    // Single sign-on on or off (handoff 05, SSO4): on asks B.QS to confirm, off does not.
+    Sso = 16,
 };
+constexpr size_t kMaxSshBlob = 2048; // a key, host key or signature blob
+constexpr size_t kMaxSshData = 8192; // what ssh asks to sign
+constexpr size_t kMaxSshSessionId = 64;
+constexpr size_t kMaxKnownHosts = 8;
+constexpr size_t kMaxKnownHostsField = 1024;
+constexpr size_t kMaxSshKeys = 8;
 
 // Requests.
 struct StatusRequest
@@ -111,8 +126,43 @@ struct UpdateRequest
 struct UnlockRequest
 {
 };
+// A question of the program that started the caller (askpass, pinentry), drawn by B.QS with the
+// requester's identity above it; nothing is stored. All text is the program's own, untrusted.
+struct AskRequest
+{
+    AskKind kind = AskKind::Secret;
+    std::string_view title; // u8 length
+    std::string_view description; // u16 length, <= kMaxAskText
+    std::string_view prompt; // u8 length
+    std::string_view ok; // u8 length: the yes button's label (empty: B.QS's own)
+    std::string_view cancel; // u8 length
+    std::string_view reported; // u8 length: what the requester says about its own client (gpg-agent's owner)
+};
+// The keys B.Secret's agent offers (v1: the card's PIV AUTH key, slot 9A).
+struct SshIdentitiesRequest
+{
+};
+// One signature for ssh (SIGN_REQUEST), with what the broker knows of the agent connection: the
+// session-bind ssh sent on it (empty host key: none), known_hosts' name for the host ssh's command line
+// names ("" if none), and the host-name fields of the known_hosts lines that carry the bound host key.
+struct SshSignRequest
+{
+    ByteView key; // u16 length <= kMaxSshBlob: the public key blob ssh names
+    ByteView data; // u16 length <= kMaxSshData
+    uint32_t flags = 0;
+    ByteView hostKey; // u16 length <= kMaxSshBlob
+    ByteView sessionId; // u8 length <= kMaxSshSessionId
+    ByteView bindSignature; // u16 length <= kMaxSshBlob
+    std::string_view destination; // u8 length
+    std::vector<std::string_view> knownHosts; // u8 count <= kMaxKnownHosts, each u16 length <= kMaxKnownHostsField
+};
+struct SsoRequest
+{
+    bool on = false;
+};
 using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
-                             DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest>;
+                             DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest,
+                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -123,11 +173,12 @@ struct DecodedRequest
 };
 Result<DecodedRequest> decodeRequest(ByteView message);
 
-// Reply bodies, one per operation (Delete, Lock, Enrol, Update and Unlock have none).
+// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock and Sso have none).
 struct StatusReply
 {
     bool locked = true;
     std::vector<uint16_t> custodies; // recipient types the vault can be opened with
+    bool sso = false; // single sign-on is on (while locked: as the vault's header says, not yet authenticated)
 };
 struct StoreReply
 {
@@ -166,8 +217,26 @@ struct ItemReply
 {
     ItemInfo item;
 };
-using ReplyBody =
-        std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply, ItemReply>;
+struct AskReply
+{
+    bool yes = false; // ok / yes; false: cancelled or no
+    ByteView value; // u8 length, <= kMaxAskAnswer: the answer to a Secret, NewSecret or Text; empty otherwise
+};
+struct SshKey
+{
+    ByteView blob; // u16 length <= kMaxSshBlob
+    std::string_view comment; // u8 length
+};
+struct SshIdentitiesReply
+{
+    std::vector<SshKey> keys; // u8 count <= kMaxSshKeys
+};
+struct SshSignReply
+{
+    ByteView signature; // u16 length <= kMaxSshBlob: the SSH signature blob
+};
+using ReplyBody = std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply,
+                               ItemReply, AskReply, SshIdentitiesReply, SshSignReply>;
 
 // An error reply: header || status, nothing else.
 Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);

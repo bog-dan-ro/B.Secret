@@ -5,9 +5,11 @@
 // to B.Secret), dbus-monitor, and this test itself through sd-bus. Skipped without dbus-daemon or
 // secret-tool. BSECRET_TEST_CORE overrides the core's path, BSECRET_TEST_BUS_CONFIG the bus config's.
 #include "ServiceHarness.hpp"
+#include "identity/Clean.hpp"
 
 #include <csignal>
 #include <map>
+#include <sys/syscall.h>
 #include <systemd/sd-bus.h>
 
 using namespace bsecret;
@@ -523,4 +525,148 @@ TEST_CASE("The shim's calls through sd-bus: sessions, properties, SetSecret, Loc
           == "org.freedesktop.Secret.Error.NoSuchObject");
     CHECK(c.call(kService, kIfService, "ChangeLock", "o", kCollection).error
           == "org.freedesktop.DBus.Error.UnknownMethod");
+}
+
+namespace {
+
+// Runs exe like B.QS launching it from a system entry: the child stops before its exec, so B.QS's launch
+// record (the fake's table: pidfd inode -> exe) exists before the program can ask anything.
+Run runLaunched(FakeBqs &bqs, const std::string &exe, std::vector<std::string> args, std::vector<std::string> env)
+{
+    int out[2];
+    REQUIRE(pipe2(out, O_CLOEXEC) == 0);
+    std::vector<char *> argv{ const_cast<char *>(exe.c_str()) }, envp;
+    for (std::string &a : args)
+        argv.push_back(a.data());
+    argv.push_back(nullptr);
+    for (std::string &e : env)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    const pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        dup2(out[1], 1);
+        raise(SIGSTOP);
+        execve(exe.c_str(), argv.data(), envp.data());
+        _exit(127);
+    }
+    ::close(out[1]);
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, WUNTRACED) == pid);
+    REQUIRE(WIFSTOPPED(status));
+    const Fd pidfd(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
+    struct stat st{};
+    REQUIRE(fstat(pidfd.get(), &st) == 0);
+    bqs.launched(static_cast<uint64_t>(st.st_ino), exe);
+    REQUIRE(kill(pid, SIGCONT) == 0);
+    Run r;
+    r.out = drain(out[0]);
+    r.status = exitStatus(pid);
+    return r;
+}
+
+// A copy of this machine's libm in dir: preloaded, a library from a place the user can write.
+std::string libmCopy(const std::string &dir)
+{
+    std::ifstream maps("/proc/self/maps");
+    std::string line, libc;
+    while (std::getline(maps, line) && libc.empty()) {
+        if (const size_t at = line.find('/'); at != std::string::npos && line.ends_with("/libc.so.6"))
+            libc = line.substr(at);
+    }
+    REQUIRE_FALSE(libc.empty());
+    const std::string copy = dir + "/libm.so.6";
+    std::filesystem::copy_file(std::filesystem::path(libc).parent_path() / "libm.so.6", copy);
+    return copy;
+}
+
+} // namespace
+
+TEST_CASE("Single sign-on end to end: the broker's check on secret-tool, B.QS's launch record, the audit"
+          * doctest::skip(kNoTools))
+{
+    // Where the real broker can find secret-tool clean: Yama >= 1, and not root (root may write every file).
+    const bool cleanHere = geteuid() != 0 && identity::ptraceScope() >= 1;
+    const std::string what =
+            cleanHere ? "clean here: the silent path runs" : "not clean here (Yama 0 or root): the fallbacks run";
+    MESSAGE(what);
+    char path[] = "/tmp/bsecret-audit-XXXXXX";
+    const Fd log(mkstemp(path));
+    REQUIRE(log);
+    unlink(path);
+    const Fd saved(dup(2));
+    REQUIRE(dup2(log.get(), 2) == 2);
+    const std::string tool = secretTool();
+    {
+        Shim shim;
+        Service &s = *shim.service;
+        const std::vector<std::string> env{ shim.bus.env(), "HOME=" + s.root };
+        s.bqs->answer({ pin(s.vault->recoveryText) });
+        REQUIRE(shim.tool(tool, { "store", "--label=mail", "service", "sso" }, "pw-sso").status == 0);
+        const Fd c = s.connect();
+        s.bqs->answer({ consent(Consent::AllowOnce) }); // B.QS confirms "on"
+        REQUIRE_FALSE(s.call(c, SsoRequest{ true }).status);
+
+        // Launched by "B.QS": "always" offered only where the broker found it clean.
+        s.bqs->clear();
+        s.bqs->answer({ consent(cleanHere ? Consent::AllowAlways : Consent::AllowOnce) });
+        CHECK(runLaunched(*s.bqs, tool, { "lookup", "service", "sso" }, env).out == "pw-sso");
+        auto seen = s.bqs->seen(cleanHere ? 2 : 1);
+        REQUIRE_FALSE(seen.empty());
+        CHECK(seen.back().type == kConsentPrompt);
+        CHECK(seen.back().always == cleanHere);
+        CHECK(seen.front().type == (cleanHere ? kLaunchQuery : kConsentPrompt));
+
+        // Again: silent where clean, else the prompt again.
+        s.bqs->clear();
+        if (!cleanHere)
+            s.bqs->answer({ consent(Consent::AllowOnce) });
+        CHECK(runLaunched(*s.bqs, tool, { "lookup", "service", "sso" }, env).out == "pw-sso");
+        seen = s.bqs->seen(1);
+        CHECK(seen.size() == 1);
+        CHECK(seen.back().type == (cleanHere ? kLaunchQuery : kConsentPrompt));
+
+        // Not launched by B.QS (a terminal's secret-tool): the prompt.
+        s.bqs->clear();
+        s.bqs->answer({ consent(Consent::AllowOnce) });
+        CHECK(shim.tool(tool, { "lookup", "service", "sso" }).out == "pw-sso");
+        CHECK(s.bqs->seen(1).back().type == kConsentPrompt);
+
+        // Launched, but with a library from a writable place preloaded: the prompt.
+        std::vector<std::string> preloaded = env;
+        preloaded.push_back("LD_PRELOAD=" + libmCopy(s.root));
+        s.bqs->clear();
+        s.bqs->answer({ consent(Consent::AllowOnce) });
+        CHECK(runLaunched(*s.bqs, tool, { "lookup", "service", "sso" }, preloaded).out == "pw-sso");
+        seen = s.bqs->seen(1);
+        CHECK(seen.back().type == kConsentPrompt);
+        CHECK_FALSE(seen.back().always);
+        CHECK(s.bqs->unanswered() == 0);
+        CHECK(s.stop() == 0);
+    }
+    REQUIRE(dup2(saved.get(), 2) == 2);
+    REQUIRE(lseek(log.get(), 0, SEEK_SET) == 0);
+    std::string lines;
+    char buf[4096];
+    for (ssize_t n; (n = read(log.get(), buf, sizeof buf)) > 0;)
+        lines.append(buf, static_cast<size_t>(n));
+    INFO(lines);
+    CHECK(lines.find("bsecret-core: audit: sso exe=" + selfExe() + " state=on result=ok") != std::string::npos);
+    const std::string get = "bsecret-core: audit: get exe=" + tool + " id=";
+    const auto has = [&](std::string_view tail) {
+        for (size_t at = lines.find(get); at != std::string::npos; at = lines.find(get, at + 1)) {
+            if (lines.substr(at, lines.find('\n', at) - at).ends_with(tail))
+                return true;
+        }
+        return false;
+    };
+    if (cleanHere) {
+        CHECK(has(" decision=always result=ok"));
+        CHECK(has(" decision=sso result=ok"));
+        CHECK(has(" decision=once sso=launch result=ok"));
+        CHECK(has(" decision=once sso=mapping result=ok"));
+    } else {
+        CHECK_FALSE(has(" decision=sso result=ok"));
+        CHECK(has(" decision=once result=ok")); // nothing marked: no sso= field
+    }
 }

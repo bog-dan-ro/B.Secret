@@ -2,8 +2,7 @@
 // bsecret-core's request handling end to end, without a broker: the test sends Forwards as the broker
 // would, and a fake B.QS on a real SOCK_SEQPACKET socketpair answers the prompts from a script. The
 // vault has a PIV recipient (skipped: no card reader here), a recovery key and a passphrase.
-#include "CoreHarness.hpp"
-#include "core/Core.hpp"
+#include "CoreRig.hpp"
 
 #include <chrono>
 #include <deque>
@@ -17,83 +16,6 @@
 using namespace bsecret;
 using namespace bsecret::proto;
 using namespace bsecret::test;
-
-namespace {
-
-struct Who
-{
-    std::string owner, exe;
-    uint32_t uid = geteuid();
-};
-const Who kA{ "exe:/usr/bin/a", "/usr/bin/a" };
-const Who kB{ "exe:/usr/bin/b", "/usr/bin/b" };
-
-// A core on a VaultDir, with a fake B.QS on its prompt channel; call() is the broker.
-struct Rig
-{
-    VaultDir vault;
-    std::unique_ptr<FakeBqs> bqs;
-    std::unique_ptr<core::Core> core; // destroyed first: closing its end ends the fake B.QS
-    std::deque<Bytes> kept; // replies are views: keep every one alive for the test
-
-    explicit Rig(bool create = true) : vault(create)
-    {
-        int fds[2];
-        REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) == 0);
-        bqs = std::make_unique<FakeBqs>(Fd(fds[1]));
-        auto prompter = core::Prompter::create(Fd(fds[0]));
-        REQUIRE(prompter);
-        // The cheapest Argon2id for a passphrase made at enrolment: the blade runs these tests too.
-        auto c = core::Core::open(vault.dir, std::move(*prompter), { nullptr, std::nullopt, { 1, 8 } });
-        REQUIRE(c);
-        core = std::move(*c);
-    }
-    ~Rig() { core.reset(); }
-
-    DecodedReply call(const Request &request, const Who &who = kA)
-    {
-        static std::vector<uint8_t> req(kMaxMessage), fwd(kMaxCoreMessage);
-        auto message = encodeRequest(req, 1, request);
-        REQUIRE(message);
-        const Bytes owner = bytesOf(who.owner);
-        auto forward = encodeForward(fwd, { 9, { owner, who.exe, 1234, who.uid, 0 }, *message });
-        REQUIRE(forward);
-        auto back = core->handleForward(*forward);
-        REQUIRE(back);
-        auto b = decodeBack(*back);
-        REQUIRE(b);
-        CHECK(b->conn == 9);
-        const Bytes &reply = kept.emplace_back(b->message.begin(), b->message.end());
-        core->wipeOutput();
-        auto decoded = decodeReply(reply);
-        REQUIRE(decoded);
-        CHECK(decoded->header.type == static_cast<uint16_t>(opOf(request)));
-        return *decoded;
-    }
-    Errc callError(const Request &request, const Who &who = kA)
-    {
-        const auto r = call(request, who);
-        REQUIRE(r.status);
-        return r.status->code;
-    }
-    SecretId store(std::string_view label, std::string_view value, const Who &who = kA,
-                   Attributes attributes = { { "service", "ssh" } }, bool replace = false)
-    {
-        const auto r =
-                call(StoreRequest{ replace, "login", label, std::move(attributes), "text/plain", view(value) }, who);
-        REQUIRE_FALSE(r.status);
-        return std::get<StoreReply>(r.body).id;
-    }
-    void unlock()
-    {
-        bqs->answer({ pin(vault.recoveryText) });
-        REQUIRE_FALSE(call(SearchRequest{}).status);
-        bqs->seen(2); // the Unlock prompt and the State note
-        bqs->clear();
-    }
-};
-
-} // namespace
 
 TEST_CASE("Status while locked lists the vault's custodies and prompts nothing")
 {
@@ -303,6 +225,60 @@ TEST_CASE("Item and Update: the caller's own entry only; Update keeps the id, as
     // Writes: store (2), label (3), attributes (4), value (5); the value's record is from the last.
     CHECK(v.epoch == 5);
     CHECK(v.entries[0].recordVersion == 5);
+}
+
+TEST_CASE("Ask: another program's question, shown with its requester, answered, nothing kept; no vault needed")
+{
+    Rig rig(false); // no vault at all: askpass works before enrolment
+    Who helper{ "exe:/usr/bin/bsecret-askpass", "/usr/bin/bsecret-askpass" };
+    helper.parent = { "/usr/bin/ssh-add", "ssh-add" };
+    helper.grandparent = { "", "gpg-agent" };
+    rig.bqs->answer({ pin("my passphrase") });
+    auto r =
+            rig.call(AskRequest{ AskKind::Secret, "T", "Enter passphrase for key:", "P:", "Yes", "No", "rep" }, helper);
+    REQUIRE_FALSE(r.status);
+    const auto &a = std::get<AskReply>(r.body);
+    CHECK(a.yes);
+    CHECK(text(a.value) == "my passphrase");
+    auto seen = rig.bqs->seen(1);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].type == kAskPrompt);
+    CHECK(seen[0].exe == "/usr/bin/bsecret-askpass");
+    CHECK(seen[0].requester == "/usr/bin/ssh-add");
+    CHECK(seen[0].requesterName == "ssh-add");
+    CHECK(seen[0].starter.empty()); // not identifiable: only its own name
+    CHECK(seen[0].starterName == "gpg-agent");
+    CHECK(seen[0].reported == "rep");
+    CHECK(seen[0].kind == AskKind::Secret);
+    CHECK(seen[0].title == "T");
+    CHECK(seen[0].description == "Enter passphrase for key:");
+    CHECK(seen[0].prompt == "P:");
+    CHECK(seen[0].ok == "Yes");
+    CHECK(seen[0].cancel == "No");
+
+    rig.bqs->clear();
+    rig.bqs->answer({ cancel(), pin(""), pin("bytes for a yes/no") });
+    CHECK_FALSE(std::get<AskReply>(rig.call(AskRequest{ AskKind::Secret, {}, "d", {}, {}, {}, {} }, helper).body).yes);
+    auto yes = rig.call(AskRequest{ AskKind::Confirm, {}, "Allow use of key?", {}, {}, {}, {} }, helper);
+    REQUIRE_FALSE(yes.status);
+    CHECK(std::get<AskReply>(yes.body).yes);
+    CHECK(std::get<AskReply>(yes.body).value.empty());
+    CHECK(rig.callError(AskRequest{ AskKind::Confirm, {}, "d", {}, {}, {}, {} }, helper) == Errc::Malformed);
+    CHECK(rig.core->locked()); // nothing about the vault changed
+}
+
+TEST_CASE("Ask while the vault is locked asks no unlock; Ask refused by B.QS is an error")
+{
+    Rig rig; // a vault, locked
+    rig.bqs->answer({ pin("x") });
+    CHECK(std::get<AskReply>(rig.call(AskRequest{ AskKind::Text, {}, "Username:", {}, {}, {}, {} }).body).yes);
+    auto seen = rig.bqs->seen(1);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].type == kAskPrompt); // no Unlock prompt before it
+    CHECK(rig.core->locked());
+    rig.bqs->clear();
+    // Nothing scripted: the fake B.QS answers Policy, as B.QS does for a prompt it cannot show.
+    CHECK(rig.callError(AskRequest{ AskKind::Secret, {}, "d", {}, {}, {}, {} }) == Errc::Policy);
 }
 
 TEST_CASE("Hmac and Derive work from the value without releasing it, and ask no consent")
