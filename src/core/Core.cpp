@@ -238,8 +238,10 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
     }
     if (const auto *e = std::get_if<proto::EnrolRequest>(&request))
         return enrol(peer, h, *e);
+    if (std::holds_alternative<proto::CardInfoRequest>(request)) // the manager's, before any vault
+        return isManager(peer) ? cardInfo(h) : fail(Errc::Policy);
     const auto op = static_cast<proto::Op>(h.type);
-    const bool managerOp = op >= proto::Op::ManagerList && op <= proto::Op::ManagerChange;
+    const bool managerOp = proto::managerOp(op); // CardInfo, the gate only, is answered above
     if (managerOp && !isManager(peer)) // before the unlock: nobody else makes the user unlock for nothing
         return fail(Errc::Policy);
     if (auto unlocked = unlock(); !unlocked)
@@ -262,6 +264,7 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
                               [&](const proto::ManagerGetRequest &r) { return managerGet(peer, h, r); },
                               [&](const proto::ManagerPutRequest &r) { return managerPut(peer, h, r); },
                               [&](const proto::ManagerChangeRequest &r) { return managerChange(peer, h, r); },
+                              [&](const proto::CustodySetRequest &r) { return custodySet(peer, h, r); },
                               [&](const proto::UnlockRequest &) {
                                   return proto::encodeReply(m_reply.span(), proto::Op::Unlock, h.id,
                                                             proto::EmptyReply{});
@@ -416,6 +419,9 @@ Result<ByteView> Core::status(const proto::Header &h)
     };
     proto::StatusReply s;
     s.locked = locked();
+#ifdef BSECRET_HAVE_TPM
+    s.tpm = m_custodies.tpm.has_value();
+#endif
     if (!locked()) {
         for (const vault::Recipient &r : m_vault.recipients)
             s.custodies.push_back(custody(r));

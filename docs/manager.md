@@ -1,11 +1,11 @@
 # The manager
 
 `bsecret-manager`, shown as **B.Secret** in the applications menu: every program's entries in one window, by group
-and by program, with their values on request, and create, edit, move, delete and "ask again" (handoff 10,
-approved 2026-12-20). It is a Qt Widgets program and the only part of B.Secret that links Qt; it holds no key and
+and by program, with their values on request, and create, edit, move, delete and "ask again"; the vault's setup and
+its custodies (handoff 10, approved 2026-12-20). It is a Qt Widgets program and the only part of B.Secret that links Qt; it holds no key and
 links no crypto, card or TPM library (a test checks its ELF NEEDED list). Code: `src/manager/`; tests:
-`tests/ManagerTests.cpp` (the window against a fake broker, offscreen) and `tests/ManagerCoreTests.cpp` (the core's
-side).
+`tests/ManagerTests.cpp` (the window against a fake broker, offscreen), `tests/ManagerCoreTests.cpp` and
+`tests/CustodyCoreTests.cpp` (the core's side).
 
 Every other client of B.Secret sees only its own entries ([protocols.md](protocols.md) §1). The manager sees all of
 them, so whoever could act as the manager would have that power. Same-user malware is the threat (design §2); what
@@ -13,7 +13,8 @@ stops it is below.
 
 ## Who may be the manager
 
-Four operations (ops 17–20, [protocols.md](protocols.md) §1) reach every owner's entries. The core runs them only
+Four operations (ops 17–20, [protocols.md](protocols.md) §1) reach every owner's entries, and a fifth (21
+`CustodySet`) changes what opens the vault. The core runs them only
 for a peer that passes **the gate**, checked before anything else, so a refused caller does not even make the user
 unlock:
 
@@ -33,7 +34,10 @@ included, until your secrets are locked again". A yes holds for this manager pro
 vault locks; a no, or any other process, asks again. Failing the gate is audited as `refused reason=manager`, the
 answer as `manager decision=granted|denied`.
 
-Lock, Unlock, Status and single sign-on are ordinary operations, which the manager uses like any client.
+`CardInfo` (op 22) passes the gate only: it reads public key metadata from the card and is needed before any vault
+exists, so there is nothing to unlock and no grant to ask for.
+
+Lock, Unlock, Status, Enrol and single sign-on are ordinary operations, which the manager uses like any client.
 
 ## What it does
 
@@ -61,6 +65,52 @@ Lock, Unlock, Status and single sign-on are ordinary operations, which the manag
 
 Everything the manager shows from the vault is other programs' data and is shown as plain text only.
 
+## Setting up
+
+With no vault, the window shows the setup page instead of the entries. It offers, in the order B.Secret will try
+them:
+
+- each retired card slot (82–95) that holds a P-384 key, with a label to type — the manager asks `CardInfo`, which
+  reads GET METADATA of each slot (no PIN, no try spent); a slot with another key is listed as not usable, and
+  without a card the page says so and offers to look again;
+- this computer's TPM, when `Status` says the core has one (the core makes a TPM custody only where `/dev/tpmrm0` or
+  `/dev/tpm0` exists);
+- a passphrase;
+- a recovery key.
+
+The first P-384 card key and the recovery key are chosen to begin with (enrolment decision E6). **Create vault**
+sends the ordinary `Enrol` with that list: B.QS confirms it, asks for the TPM PIN or the passphrase and shows the
+recovery key in B.Secret's own prompts, and the window then opens the new vault (B.QS asks for the manager's access
+once). Generating a key on the card is stage 3; until then a slot needs a key made with `yubico-piv-tool`.
+
+## Custodies
+
+**Custodies** in the toolbar opens the list of what opens the vault, in the order B.Secret tries it, with Add (a free
+card slot holding a P-384 key, the TPM, a passphrase, a recovery key — one of each but the cards), Remove, Change (a
+new TPM PIN, passphrase or recovery key), Move up and Move down. Nothing is sent until **Apply**; then the whole list
+goes to the core as one `CustodySet`, each item "keep custody #i" or "new: type, slot, label". The dialog says
+beforehand what the change will ask for. The last custody cannot be removed.
+
+What the core does with it ([protocols.md](protocols.md) §1, [vault-format.md](vault-format.md)):
+
+- it always asks first in B.QS's **ConfirmCustody** prompt, which lists the custodies after the change, the removed
+  ones, and whether a new master key follows (decision D1: the manager's grant does not cover custodies);
+- **additions and a new order** keep the master key: the new custodies are made as at enrolment (a card's public key
+  read without a PIN, a TPM PIN or passphrase typed in B.QS, a new recovery key shown once);
+- **a removal or a change makes a new master key** (decision 5): every entry's data key is wrapped again; a kept card
+  needs nothing (its public point is in the vault); a TPM PIN and a passphrase are typed again in B.QS (the same or a
+  new one — a TPM gets a new sealed object); and if the vault had a recovery key, B.QS's **RecoveryChoice** prompt
+  offers to keep it by typing it (checked against the vault's recovery recipient; wrong asks again) or to get a new
+  one, shown once (Bogdan's review of § 9). A copy of the old vault file still opens with the removed secret — to the
+  old master and the entries as they were — never the new one;
+- a cancel at any step writes nothing; the change is one write.
+
+PINs, passphrases and recovery keys pass only through B.QS's prompts to the core, never through the manager.
+
+While the vault is open through the card (the lock on card removal, [protocols.md](protocols.md) §1), removing the
+card's custody does not end the watch: the vault was opened with that card and the core still holds its PIN for the
+SSH agent, so taking the card out still locks the vault and drops the PIN, until the next lock.
+
 ## The manager process
 
 Before Qt starts, `main()`:
@@ -82,7 +132,9 @@ the manager's window). PINs, passphrases and recovery keys never do: they stay o
 ## Audit
 
 `manager-list exe=… entries=N` when a listing starts; a value released to the manager is `get exe=<program> id=…
-decision=manager`; changes are `store`, `update`, `delete` and `unmark` lines per entry with `by=manager`. `exe` is
+decision=manager`; changes are `store`, `update`, `delete` and `unmark` lines per entry with `by=manager`. A custody
+change is one `custody` line: the types after it, the types removed, whether the master changed, how the recovery key
+went through it (`retyped`, `new`), and the result; never a label. Setting up is the ordinary `enrol` line. `exe` is
 the program the entry belongs to (its path, as in every other line; the manager's own for a Personal entry), so a
 program's history reads the same whoever touched its entries ([hardening.md](hardening.md)).
 
@@ -98,4 +150,5 @@ absolute `Exec` the core expects. A tree installed under another prefix than it 
 - Outside B.QS there is no launch record, so the manager lists nothing (B.Secret itself runs only under B.QS today).
 - A machine with Yama 0 lets no manager in (as single sign-on).
 - What the manager shows is on the screen: a screenshot the user takes, or someone looking, sees it.
-- Vault setup and custodies (stage 2) and the smart card (stage 3) come next; until then, `bsecret enrol`.
+- The smart card's own management — PIN and PUK, key generation — is stage 3. The setup page needs a P-384 key already
+  in a retired slot.

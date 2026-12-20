@@ -7,7 +7,10 @@
 #include "core/Core.hpp"
 
 #include <deque>
+#include <fstream>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -26,6 +29,37 @@ const Who kB{ "exe:/usr/bin/b", "/usr/bin/b" };
 // The bsecret-manager every Rig's core answers the manager operations for (docs/manager.md).
 inline constexpr std::string_view kManagerExe = "/usr/bin/bsecret-manager";
 
+// The audit lines the core writes to stderr meanwhile (BSECRET_AUDIT's default before open()).
+struct Audit
+{
+    std::string path = "/tmp/bsecret-manager-audit-XXXXXX";
+    int saved = -1;
+    Audit()
+    {
+        const int fd = mkstemp(path.data());
+        REQUIRE(fd >= 0);
+        std::fflush(stderr);
+        saved = dup(2);
+        dup2(fd, 2);
+        ::close(fd);
+    }
+    std::string lines()
+    {
+        std::fflush(stderr);
+        std::ifstream in(path);
+        std::stringstream s;
+        s << in.rdbuf();
+        return s.str();
+    }
+    ~Audit()
+    {
+        std::fflush(stderr);
+        dup2(saved, 2);
+        ::close(saved);
+        ::unlink(path.c_str());
+    }
+};
+
 // A core on a VaultDir, with a fake B.QS on its prompt channel; call() is the broker.
 struct Rig
 {
@@ -35,8 +69,9 @@ struct Rig
     std::deque<Bytes> kept; // replies are views: keep every one alive for the test
 
     // card: the custodies' card (a FakeCard); with one the vault gets no PIV-shaped recipient, which the card
-    // would be asked to open.
-    explicit Rig(bool create = true, piv::ApduTransport *card = nullptr) : vault(create, {}, card == nullptr)
+    // would be asked to open. tpm: the custodies' TCTI (a swtpm's), none by default.
+    explicit Rig(bool create = true, piv::ApduTransport *card = nullptr, std::optional<std::string> tpm = std::nullopt)
+        : vault(create, {}, card == nullptr)
     {
         int fds[2];
         REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) == 0);
@@ -44,7 +79,7 @@ struct Rig
         auto prompter = core::Prompter::create(Fd(fds[0]));
         REQUIRE(prompter);
         // The cheapest Argon2id for a passphrase made at enrolment: the blade runs these tests too.
-        auto c = core::Core::open(vault.dir, std::move(*prompter), { card, std::nullopt, { 1, 8 } },
+        auto c = core::Core::open(vault.dir, std::move(*prompter), { card, std::move(tpm), { 1, 8 } },
                                   std::string(kManagerExe));
         REQUIRE(c);
         core = std::move(*c);

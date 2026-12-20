@@ -193,7 +193,10 @@ int main()
     static piv::PcscTransport card; // connects only when a PIV recipient is being opened
     core::Custodies custodies{ &card, std::nullopt, {} }; // E3: the format's Argon2id default
 #ifdef BSECRET_HAVE_TPM
-    custodies.tpm = std::string(); // the TSS default TCTI; used only for a TPM recipient
+    // The TSS default TCTI, used only for a TPM recipient; only on a machine that has a TPM, so that Status tells the
+    // manager the truth and a TPM custody is refused where there is none (the blade has no TPM).
+    if (access("/dev/tpmrm0", F_OK) == 0 || access("/dev/tpm0", F_OK) == 0)
+        custodies.tpm = std::string();
 #endif
     // The manager operations answer only this executable (docs/manager.md); none when built without the manager.
     auto core = core::Core::open(dir, std::move(*prompter), custodies, BSECRET_MANAGER_PATH);

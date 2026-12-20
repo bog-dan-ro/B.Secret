@@ -110,6 +110,10 @@ Result<SecretId> putSecret(Vault &vault, crypto::Key master, Entry entry, ByteVi
 // Replaces the value of owner's entry id under a fresh data key; the id and the creation time stay,
 // the record version becomes the next write's epoch. NotFound for another owner's entry.
 Result<void> setSecret(Vault &vault, crypto::Key master, ByteView owner, const SecretId &id, ByteView value);
+// A new master (a rotation, decision 5): every entry's data key unwrapped with K_owner under from and wrapped again
+// under to, with a fresh nonce; the records stay as they are. AuthFailed if a key does not open under from (the
+// vault is unchanged then).
+Result<void> rewrapKeys(Vault &vault, crypto::Key from, crypto::Key to);
 // Decrypts a value for owner. Keys and AADs are derived from the requesting owner, so asking
 // for another owner's secret fails with Errc::AuthFailed even if the caller picked the wrong entry.
 Result<SecureBuffer> getSecret(const Vault &vault, crypto::Key master, ByteView owner, const SecretId &id);

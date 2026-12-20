@@ -28,6 +28,11 @@ constexpr size_t kMaxCustodyLabel = 64;
 constexpr size_t kMaxMetadata = 60 * 1024;
 constexpr size_t kMaxOwner = 255; // an owner id, as the vault stores it
 constexpr size_t kMaxManagerIds = 1024; // the entries one ManagerChange acts on
+// CustodySet: an item that keeps one of the vault's recipients rather than naming a new custody.
+constexpr uint16_t kCustodyKeep = 0;
+constexpr uint8_t kFirstCardSlot = 0x82; // CardInfo lists the retired slots, 0x82..0x95
+constexpr uint8_t kLastCardSlot = 0x95;
+constexpr size_t kMaxCardSlots = kLastCardSlot - kFirstCardSlot + 1;
 
 enum class Op : uint16_t {
     Status = 1,
@@ -55,7 +60,17 @@ enum class Op : uint16_t {
     ManagerGet = 18,
     ManagerPut = 19,
     ManagerChange = 20,
+    // The vault's custodies (handoff 10, stage 2): the manager's too, behind the same gate and grant; and what the card
+    // holds, read without a PIN, behind the gate only (it needs no vault).
+    CustodySet = 21,
+    CardInfo = 22,
 };
+// The manager's operations (docs/manager.md), 17..22: the core runs them only for the installed manager (the gate), and
+// the broker makes its clean check (docs/sso.md) for each, since the gate rests on it.
+constexpr bool managerOp(Op op)
+{
+    return op >= Op::ManagerList && op <= Op::CardInfo;
+}
 constexpr size_t kMaxSshBlob = 2048; // a key, host key or signature blob
 constexpr size_t kMaxSshData = 8192; // what ssh asks to sign
 constexpr size_t kMaxSshSessionId = 64;
@@ -214,10 +229,28 @@ struct ManagerChangeRequest
     std::string_view collection; // u8 length; only on the wire for SetCollection
     std::vector<SecretId> ids; // u16 count
 };
-using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
-                             DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest,
-                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest, ManagerListRequest,
-                             ManagerGetRequest, ManagerPutRequest, ManagerChangeRequest>;
+// The custodies the vault is to open with, in the order the core is to try them: each item keeps one of the vault's
+// recipients (type kCustodyKeep, its position in the vault) or is a new custody as Enrol names one. A recipient not
+// kept is removed, and that makes a new master key (decision 5, docs/manager.md).
+struct CustodyItem
+{
+    uint16_t type = kCustodyKeep; // or kCustody*
+    uint8_t index = 0; // kCustodyKeep: the recipient's position in the vault, < kMaxEnrol
+    uint8_t slot = 0; // a new card custody: a retired slot 0x82..0x95
+    std::string_view label; // a new card custody: <= kMaxCustodyLabel
+};
+struct CustodySetRequest
+{
+    std::vector<CustodyItem> items; // 1..kMaxEnrol
+};
+struct CardInfoRequest
+{
+};
+using Request =
+        std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest, DeriveRequest,
+                     LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest, AskRequest,
+                     SshIdentitiesRequest, SshSignRequest, SsoRequest, ManagerListRequest, ManagerGetRequest,
+                     ManagerPutRequest, ManagerChangeRequest, CustodySetRequest, CardInfoRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -232,8 +265,8 @@ Result<DecodedRequest> decodeRequest(ByteView message);
 size_t metadataSize(std::string_view collection, std::string_view label, const Attributes &attributes,
                     std::string_view contentType);
 
-// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock and Sso have none; ManagerGet answers as Get,
-// ManagerPut as Store).
+// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock, Sso and CustodySet have none; ManagerGet
+// answers as Get, ManagerPut as Store).
 struct CustodyInfo
 {
     uint16_t type = 0; // the recipient type
@@ -245,6 +278,7 @@ struct StatusReply
     bool locked = true;
     std::vector<CustodyInfo> custodies; // u8 count: what the vault can be opened with, in the order the core tries
     bool sso = false; // single sign-on is on (while locked: as the vault's header says, not yet authenticated)
+    bool tpm = false; // this machine has a TPM the core can make a custody with
 };
 struct StoreReply
 {
@@ -327,9 +361,21 @@ struct ManagerChangeReply
 {
     uint16_t changed = 0;
 };
+// A retired slot that holds a key, with the algorithm the card reports for it (0x14: P-384, the only one a custody
+// takes).
+struct CardSlot
+{
+    uint8_t slot = 0; // 0x82..0x95
+    uint8_t alg = 0;
+};
+struct CardInfoReply
+{
+    bool present = false; // a PIV card answered
+    std::vector<CardSlot> keys; // u8 count <= kMaxCardSlots: the retired slots holding a key; none unless present
+};
 using ReplyBody =
         std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply, ItemReply,
-                     AskReply, SshIdentitiesReply, SshSignReply, ManagerListReply, ManagerChangeReply>;
+                     AskReply, SshIdentitiesReply, SshSignReply, ManagerListReply, ManagerChangeReply, CardInfoReply>;
 
 // An error reply: header || status, nothing else.
 Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);

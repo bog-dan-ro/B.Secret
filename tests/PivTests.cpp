@@ -216,6 +216,63 @@ TEST_CASE("Slot key: a P-384 key is read; a P-256 key is refused (retired)")
     checkReplayed(old);
 }
 
+TEST_CASE("Retired slots (the manager's CardInfo): one session, GET METADATA 82..95, no PIN, no reset")
+{
+    // 82: P-384; 83: P-256; 84: empty (metadata without an algorithm); 85: algorithm 0; 86..8C absent (6A88);
+    // 8D..95 not on this card (6A86).
+    std::vector<Event> events{ open(), apdu(kSelect, "9000") };
+    for (unsigned slot = 0x82; slot <= 0x95; ++slot) {
+        const Bytes get = hex(std::format("00f700{:02x}", slot));
+        if (slot == 0x82)
+            events.push_back(apdu(get, "010114 02020200 9000"));
+        else if (slot == 0x83)
+            events.push_back(apdu(get, "010111 9000"));
+        else if (slot == 0x84)
+            events.push_back(apdu(get, "02020200 9000"));
+        else if (slot == 0x85)
+            events.push_back(apdu(get, "010100 9000"));
+        else
+            events.push_back(apdu(get, slot <= 0x8C ? "6a88" : "6a86"));
+    }
+    events.push_back(close(false));
+    ReplayTransport card(events);
+    auto slots = piv::retiredSlots(card);
+    REQUIRE(slots);
+    REQUIRE(slots->size() == 2);
+    CHECK((*slots)[0].slot == 0x82);
+    CHECK((*slots)[0].alg == 0x14);
+    CHECK((*slots)[1].slot == 0x83);
+    CHECK((*slots)[1].alg == 0x11);
+    checkReplayed(card);
+
+    // Another status word ends the listing with CardStatus; the session still ends (no reset).
+    ReplayTransport odd({ open(), apdu(kSelect, "9000"), apdu(hex("00f70082"), "6d00"), close(false) });
+    auto refused = piv::retiredSlots(odd);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().code == Errc::CardStatus);
+    CHECK(refused.error().detail == 0x6D00);
+    checkReplayed(odd);
+    // Not a PIV card: SELECT fails.
+    ReplayTransport other({ open(), apdu(kSelect, "6a82"), close(false) });
+    CHECK(piv::retiredSlots(other).error().code == Errc::CardStatus);
+    checkReplayed(other);
+}
+
+TEST_CASE("Recorded retired slots of the test card (bsecret-piv-live --slots): 82 P-256, 83 P-384, the rest empty")
+{
+    // PivApplet answers an empty slot's GET METADATA without an algorithm, and 8D..95 with 6A86.
+    const Transcript t = parseTranscript(readFile(dataDir() + "/retired-slots.txt"));
+    ReplayTransport card(t.events);
+    auto slots = piv::retiredSlots(card);
+    REQUIRE(slots);
+    REQUIRE(slots->size() == 2);
+    CHECK((*slots)[0].slot == 0x82);
+    CHECK((*slots)[0].alg == 0x11);
+    CHECK((*slots)[1].slot == 0x83);
+    CHECK((*slots)[1].alg == vault::kAlgP384);
+    checkReplayed(card);
+}
+
 namespace {
 
 // tests/apdu/slot83-p384-roundtrip.txt, recorded by bsecret-piv-live on the blade (test card, slot 83):

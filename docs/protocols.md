@@ -34,7 +34,7 @@ caller's own entries only.
 
 | Type | Request body | Reply fields |
 |---|---|---|
-| 1 Status | — | `locked u8` (0/1), custodies in the order the core tries them: `u8` count × (recipient type `u16`, slot `u8` (a card's; 0 for the others), label `str8` (a card's; empty for the others)), `sso u8` (0/1: single sign-on on; while locked as the header says, not yet authenticated) |
+| 1 Status | — | `locked u8` (0/1), custodies in the order the core tries them: `u8` count × (recipient type `u16`, slot `u8` (a card's; 0 for the others), label `str8` (a card's; empty for the others)), `sso u8` (0/1: single sign-on on; while locked as the header says, not yet authenticated), `tpm u8` (0/1: this machine has a TPM the core can make a custody with) |
 | 2 Store | `replace u8` (0/1), collection `str8`, label `str16`, `attributes`, content type `str8`, value `blob32` (≤ 60 KiB) | `id` |
 | 3 Search | collection `str8` (empty = all), `attributes` (all must match) | `u16` count × item: `id`, collection `str8`, label `str16`, `attributes`, content type `str8`, created `u64`, modified `u64` |
 | 4 Get | `id` | value `blob32` (≤ 60 KiB) |
@@ -54,6 +54,8 @@ caller's own entries only.
 | 18 ManagerGet | `id` | value `blob32` (≤ 60 KiB), as `Get` |
 | 19 ManagerPut | `id` (all zero: a new entry), `mask u8` (1 owner, 2 collection, 4 label, 8 attributes, 16 value; a new entry all five, a change at least one, no other bit), then only the fields the mask names, in this order: owner `str8` (1…255), collection `str8`, label `str16`, `attributes`, content type `str8` + value `blob32` (≤ 60 KiB) | `id`, as `Store` |
 | 20 ManagerChange | action `u8` (1 delete, 2 un-mark "always", 3 move to a collection), collection `str8` (only for 3), `u16` count (1…1024) × `id` | `u16` entries changed |
+| 21 CustodySet | `u8` count (1…16) × item: type `u16` — 0: keep the vault's recipient at `index u8` (0…15); 2, 3, 4, 5: a new custody as in `Enrol` (for a card: slot `u8`, label `str8` ≤ 64) | — |
+| 22 CardInfo | — | `present u8` (0/1: a PIV card answered), `u8` count (≤ 20; 0 unless present) × (slot `u8` (0x82…0x95), algorithm `u8` as GET METADATA reports it: 0x14 P-384) — the retired slots that hold a key |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -98,6 +100,18 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   id) and clears the "always" mark; `owner` must be `exe:` and an absolute path. `ManagerChange` changes all its
   entries or none (an unknown id: `NotFound`; a repeated one: `Malformed`), in one write. None of them prompts for
   consent: the grant is the consent.
+- `CustodySet` and `CardInfo` are the manager's too ([manager.md](manager.md), "Custodies"). `CustodySet` passes the
+  gate and the grant as ops 17–20, and is then always confirmed in B.QS's `ConfirmCustody` prompt, grant or not. Its
+  list is the vault's custodies as wanted, in order: a recipient not kept is removed. Additions and a new order wrap the
+  current master for the new recipients; a removal (and a change, which is a removal and a new one) makes a new master
+  ([vault-format.md](vault-format.md), "Removing a recipient"): a kept card is wrapped again from its public point,
+  every other custody — kept or new — is made again in B.QS's prompts (`NewSecret` for a TPM PIN or a passphrase; for a
+  recovery key `RecoveryChoice` when the vault had one, else a new key and `ShowSecret`). The rules of `Enrol` hold for
+  the result (one TPM, one passphrase, one recovery key, each slot once and retired: `Malformed`; a new card without a
+  reader, a TPM to make without one: `Unsupported`), checked before any prompt. A no or a cancel at any step answers
+  `Policy` and writes nothing; the change is one write. The same list as the vault's asks nothing and writes nothing.
+  `CardInfo` reads the card without a PIN (no try spent) and needs no vault, so it passes the gate only, not the unlock
+  or the grant; no card, no reader or a card that is not PIV answers `present` 0.
 - `Sso` turns single sign-on on (after B.QS's `ConfirmSso` prompt; a no answers `Policy`) or off (no prompt)
   ([sso.md](sso.md)). It writes the vault, so a locked vault is unlocked first.
 
@@ -121,7 +135,7 @@ is the process's comm, which it chooses itself. Only `Ask` uses them.
 
 The pidfd inode names the client process for the boot (pidfs, 64-bit): it is what B.QS's launch records are
 keyed by. The single sign-on check is made by the broker at each `Get` (native) and `GetSecret(s)` (Secret
-Service), and at each manager operation (17–20, whose gate it is: [manager.md](manager.md)), not at connect; every
+Service), and at each manager operation (17–22, whose gate it is: [manager.md](manager.md)), not at connect; every
 other request carries "not checked" ([sso.md](sso.md)). Both are as good as
 the rest of the broker's word.
 
@@ -142,6 +156,10 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | `0x0208` Launch | pidfd inode `u64` | the program B.QS started for that process from a system entry, `str16` (≤ 4096; empty: none). Nothing is drawn ([sso.md](sso.md)) |
 | `0x0209` ConfirmSso | exe `str16` | `u8` as Consent, up to 2: 0 = no (single sign-on stays off), else yes |
 | `0x020A` ManagerAccess | exe `str16` (the manager) | `u8` as Consent, up to 2: 0 = no, else yes — for this manager process until the vault locks ([manager.md](manager.md)) |
+| `0x020C` ConfirmCustody | exe `str16` (the manager), rotate `u8` (0/1: something is removed, so a new master), `u8` count (1…32) × (change `u8`: 1 kept, 2 added, 3 removed; custody `u16`; label `str8` (a card's)) — the custodies after the change in their order, then the removed ones | `u8` as Consent, up to 2: 0 = no (nothing changes), else yes |
+| `0x020D` RecoveryChoice | again `u8` (0/1: the key typed last was not it) | as Unlock, with 0…64 bytes: cancelled, or 1 followed by `u8` length ‖ bytes — empty: a new key (the core then generates it and shows it with `ShowSecret`); else the recovery key retyped, which the core checks against the vault's recovery recipient (wrong: asked again) |
+
+`0x020B` is reserved for the card's prompt (handoff 10, stage 3).
 
 B.QS draws `Ask` apart from B.Secret's own prompts: the requester and its starter above the program's
 text, and never the session's mark (handoff 05, A8). B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the

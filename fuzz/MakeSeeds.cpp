@@ -178,6 +178,28 @@ bool protoSeeds(const std::string &dir)
         ok &= add(encodePrompt(buf, 12, ManagerAccessPrompt{ "/usr/bin/bsecret-manager" }));
         ok &= add(encodeAnswer(buf, kManagerAccessPrompt, 12, Consent::AllowOnce));
     }
+    // The custodies (handoff 10, stage 2): CustodySet, CardInfo, Status's TPM flag, ConfirmCustody, RecoveryChoice.
+    ok &= add(encodeRequest(buf, 1,
+                            CustodySetRequest{ { { kCustodyKeep, 1, 0, {} },
+                                                 { kCustodyPiv, 0, 0x84, "work" },
+                                                 { kCustodyTpm, 0, 0, {} },
+                                                 { kCustodyPassphrase, 0, 0, {} },
+                                                 { kCustodyRecovery, 0, 0, {} } } }));
+    ok &= add(encodeReply(buf, Op::CustodySet, 1, EmptyReply{}));
+    ok &= add(encodeRequest(buf, 1, CardInfoRequest{}));
+    ok &= add(encodeReply(buf, Op::CardInfo, 1, CardInfoReply{ true, { { 0x82, 0x14 }, { 0x83, 0x11 } } }));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ true, { { 4, 0, {} } }, false, true }));
+    ok &= add(encodePrompt(buf, 13,
+                           ConfirmCustodyPrompt{ "/usr/bin/bsecret-manager",
+                                                 true,
+                                                 { { CustodyChange::Kept, 2, "work" },
+                                                   { CustodyChange::Added, 5, {} },
+                                                   { CustodyChange::Removed, 4, {} } } }));
+    ok &= add(encodeAnswer(buf, kConfirmCustodyPrompt, 13, Consent::AllowOnce));
+    ok &= add(encodePrompt(buf, 14, RecoveryChoicePrompt{ true }));
+    ok &= add(encodeAnswer(buf, kRecoveryChoicePrompt, 14, UnlockAnswer{ false, {} }));
+    ok &= add(encodeAnswer(buf, kRecoveryChoicePrompt, 14,
+                           UnlockAnswer{ false, view("ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ") }));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;

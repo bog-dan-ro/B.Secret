@@ -121,23 +121,44 @@ void body(SpanWriter &out, const HmacRequest &r)
     id(out, r.id);
     wire::blob32(out, r.data, kMaxValue);
 }
+// A new custody as Enrol and CustodySet name it: type, then for a card its slot and label.
+void wanted(SpanWriter &out, uint16_t type, uint8_t slot, std::string_view label)
+{
+    out.u16(type);
+    if (type == kCustodyPiv) {
+        if (label.size() > kMaxCustodyLabel)
+            return out.fail();
+        out.u8(slot);
+        wire::str8(out, label);
+    } else if (type != kCustodyTpm && type != kCustodyPassphrase && type != kCustodyRecovery) {
+        return out.fail();
+    }
+}
 void body(SpanWriter &out, const EnrolRequest &r)
 {
     if (r.recipients.empty() || r.recipients.size() > kMaxEnrol)
         return out.fail();
     out.u8(static_cast<uint8_t>(r.recipients.size()));
-    for (const WantedRecipient &w : r.recipients) {
-        out.u16(w.type);
-        if (w.type == kCustodyPiv) {
-            if (w.label.size() > kMaxCustodyLabel)
-                return out.fail();
-            out.u8(w.slot);
-            wire::str8(out, w.label);
-        } else if (w.type != kCustodyTpm && w.type != kCustodyPassphrase && w.type != kCustodyRecovery) {
-            return out.fail();
+    for (const WantedRecipient &w : r.recipients)
+        wanted(out, w.type, w.slot, w.label);
+}
+void body(SpanWriter &out, const CustodySetRequest &r)
+{
+    if (r.items.empty() || r.items.size() > kMaxEnrol)
+        return out.fail();
+    out.u8(static_cast<uint8_t>(r.items.size()));
+    for (const CustodyItem &i : r.items) {
+        if (i.type != kCustodyKeep) {
+            wanted(out, i.type, i.slot, i.label);
+            continue;
         }
+        if (i.index >= kMaxEnrol)
+            return out.fail();
+        out.u16(kCustodyKeep);
+        out.u8(i.index);
     }
 }
+void body(SpanWriter &, const CardInfoRequest &) { }
 void body(SpanWriter &out, const ManagerListRequest &r)
 {
     out.u32(r.from);
@@ -193,6 +214,17 @@ void body(SpanWriter &out, const DeriveRequest &r)
     out.u16(static_cast<uint16_t>(r.info.size()));
     out.bytes(r.info);
     out.u8(r.length);
+}
+
+// The inverse of wanted(): false for a type that names no custody.
+bool wanted(Reader &in, uint16_t type, uint8_t &slot, std::string_view &label)
+{
+    if (type == kCustodyPiv) {
+        slot = in.u8();
+        label = wire::str8(in);
+        return label.size() <= kMaxCustodyLabel;
+    }
+    return type == kCustodyTpm || type == kCustodyPassphrase || type == kCustodyRecovery;
 }
 
 Result<Request> readRequest(Op op, Reader &in)
@@ -303,18 +335,33 @@ Result<Request> readRequest(Op op, Reader &in)
         for (uint8_t i = 0; i < count && in.ok(); ++i) {
             WantedRecipient w;
             w.type = in.u16();
-            if (w.type == kCustodyPiv) {
-                w.slot = in.u8();
-                w.label = wire::str8(in);
-                if (w.label.size() > kMaxCustodyLabel)
-                    in.fail();
-            } else if (w.type != kCustodyTpm && w.type != kCustodyPassphrase && w.type != kCustodyRecovery) {
+            if (!wanted(in, w.type, w.slot, w.label))
                 in.fail();
-            }
             r.recipients.push_back(w);
         }
         return r;
     }
+    case Op::CustodySet: {
+        CustodySetRequest r;
+        const uint8_t count = in.u8();
+        if (count < 1 || count > kMaxEnrol)
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            CustodyItem c;
+            c.type = in.u16();
+            if (c.type == kCustodyKeep) {
+                c.index = in.u8();
+                if (c.index >= kMaxEnrol)
+                    in.fail();
+            } else if (!wanted(in, c.type, c.slot, c.label)) {
+                in.fail();
+            }
+            r.items.push_back(c);
+        }
+        return r;
+    }
+    case Op::CardInfo:
+        return CardInfoRequest{};
     case Op::ManagerList:
         return ManagerListRequest{ in.u32() };
     case Op::ManagerGet:
@@ -458,12 +505,15 @@ bool answers(Op op, const ReplyBody &body)
         return std::holds_alternative<StoreReply>(body);
     case Op::ManagerChange:
         return std::holds_alternative<ManagerChangeReply>(body);
+    case Op::CardInfo:
+        return std::holds_alternative<CardInfoReply>(body);
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
     case Op::Update:
     case Op::Unlock:
     case Op::Sso:
+    case Op::CustodySet:
         return std::holds_alternative<EmptyReply>(body);
     }
     return false;
@@ -483,6 +533,7 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                                wire::str8(out, c.label);
                            }
                            out.u8(r.sso ? 1 : 0);
+                           out.u8(r.tpm ? 1 : 0);
                        },
                        [&](const StoreReply &r) { id(out, r.id); },
                        [&](const SearchReply &r) {
@@ -531,6 +582,18 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                                managerItem(out, i);
                        },
                        [&](const ManagerChangeReply &r) { out.u16(r.changed); },
+                       [&](const CardInfoReply &r) {
+                           if (r.keys.size() > kMaxCardSlots || (!r.present && !r.keys.empty()))
+                               return out.fail();
+                           out.u8(r.present ? 1 : 0);
+                           out.u8(static_cast<uint8_t>(r.keys.size()));
+                           for (const CardSlot &c : r.keys) {
+                               if (c.slot < kFirstCardSlot || c.slot > kLastCardSlot)
+                                   return out.fail();
+                               out.u8(c.slot);
+                               out.u8(c.alg);
+                           }
+                       },
                },
                body);
 }
@@ -552,7 +615,9 @@ ReplyBody readReplyBody(Op op, Reader &in)
         }
         const uint8_t sso = in.u8();
         r.sso = sso == 1;
-        if (locked > 1 || sso > 1)
+        const uint8_t tpm = in.u8();
+        r.tpm = tpm == 1;
+        if (locked > 1 || sso > 1 || tpm > 1)
             in.fail();
         return r;
     }
@@ -627,12 +692,28 @@ ReplyBody readReplyBody(Op op, Reader &in)
         return StoreReply{ wire::secretId(in) };
     case Op::ManagerChange:
         return ManagerChangeReply{ in.u16() };
+    case Op::CardInfo: {
+        CardInfoReply r;
+        const uint8_t present = in.u8();
+        r.present = present == 1;
+        const uint8_t count = in.u8();
+        if (present > 1 || count > kMaxCardSlots || (present == 0 && count != 0))
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            CardSlot c{ in.u8(), in.u8() };
+            if (c.slot < kFirstCardSlot || c.slot > kLastCardSlot)
+                in.fail();
+            r.keys.push_back(c);
+        }
+        return r;
+    }
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
     case Op::Update:
     case Op::Unlock:
     case Op::Sso:
+    case Op::CustodySet:
         return EmptyReply{};
     }
     in.fail();
@@ -641,13 +722,15 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::ManagerChange);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::CardInfo);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::ManagerChange));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::CardInfo));
+static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::CustodySet) - 1, Request>,
+                             CustodySetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::ManagerList) - 1, Request>,
                              ManagerListRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::Get) - 1, Request>, GetRequest>);

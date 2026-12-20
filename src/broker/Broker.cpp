@@ -236,7 +236,7 @@ void Broker::read(Client &c)
         // Single sign-on (docs/sso.md): checked at every release, now, not at connect; and at every manager
         // operation, whose gate is the same check (docs/manager.md).
         const auto op = proto::opOf(request->request);
-        if (op == proto::Op::Get || (op >= proto::Op::ManagerList && op <= proto::Op::ManagerChange))
+        if (op == proto::Op::Get || proto::managerOp(op))
             peer.sso = identity::cleanCheck(c.pidfd.get(), static_cast<pid_t>(c.pid));
         if (auto forward = proto::encodeForward(m_tx, { c.id, peer, message })) {
             toCore(*forward);

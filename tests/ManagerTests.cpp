@@ -4,13 +4,16 @@
 // modal questions are answered by the tests' hooks. Renders land in the build tree (manager-*.png) for review.
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "manager/Connection.hpp"
+#include "manager/Custodies.hpp"
 #include "manager/EntryDialog.hpp"
 #include "manager/MainWindow.hpp"
 #include "vault/Vault.hpp"
 
 #include <doctest/doctest.h>
 
+#include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -58,6 +61,15 @@ struct FakeEntry
     uint32_t policy = 0;
 };
 
+// A custody as the fake broker keeps it (Status) or receives it (Enrol, CustodySet).
+struct FakeCustody
+{
+    uint16_t type = 0;
+    uint8_t slot = 0;
+    std::string label;
+    bool operator==(const FakeCustody &) const = default;
+};
+
 // What the fake broker received, for the checks.
 struct Received
 {
@@ -66,9 +78,11 @@ struct Received
     ManagerAction action{};
     std::string owner, collection, label, contentType, value;
     std::vector<SecretId> ids;
+    std::vector<FakeCustody> custodies; // Enrol, CustodySet: what was asked for (type 0: keep, slot = the index)
 };
 
-// The native protocol from a vault in memory: Status, Lock, Sso and the four manager operations.
+// The native protocol from a vault in memory: Status, Lock, Sso, the four manager operations, Enrol, CustodySet and
+// CardInfo.
 class FakeBroker
 {
 public:
@@ -103,6 +117,10 @@ public:
     bool noVault = false;
     bool sso = false;
     bool refuseList = false; // the gate or the user said no
+    bool tpm = false;
+    bool cardPresent = true;
+    std::vector<CardSlot> cardKeys{ { 0x83, 0x14 } };
+    std::vector<FakeCustody> custodies{ { kCustodyPiv, 0x83, "work card" }, { kCustodyRecovery, 0, {} } };
     std::vector<FakeEntry> entries;
     std::vector<Received> received;
 
@@ -176,10 +194,43 @@ private:
         r.op = op;
         const auto error = [&](Errc e) { return encodeError(out, op, h.id, { e }); };
         if (std::holds_alternative<StatusRequest>(request)) {
-            StatusReply s{ locked, {}, sso };
-            if (!noVault)
-                s.custodies = { { kCustodyPiv, 0x83, "work card" }, { kCustodyRecovery, 0, {} } };
+            StatusReply s{ locked, {}, sso, tpm };
+            if (!noVault) {
+                for (const FakeCustody &c : custodies)
+                    s.custodies.push_back({ c.type, c.slot, c.label });
+            }
             return encodeReply(out, op, h.id, s);
+        }
+        if (std::holds_alternative<CardInfoRequest>(request)) {
+            received.push_back(r);
+            return encodeReply(out, op, h.id,
+                               CardInfoReply{ cardPresent, cardPresent ? cardKeys : std::vector<CardSlot>{} });
+        }
+        if (const auto *e = std::get_if<EnrolRequest>(&request)) {
+            for (const WantedRecipient &w : e->recipients)
+                r.custodies.push_back({ w.type, w.slot, str(w.label) });
+            received.push_back(r);
+            if (!noVault)
+                return error(Errc::Policy);
+            custodies = r.custodies;
+            noVault = false;
+            locked = false;
+            return encodeReply(out, op, h.id, EmptyReply{});
+        }
+        if (const auto *c = std::get_if<CustodySetRequest>(&request)) {
+            std::vector<FakeCustody> next;
+            for (const CustodyItem &i : c->items) {
+                r.custodies.push_back({ i.type, i.type == kCustodyKeep ? i.index : i.slot, str(i.label) });
+                if (i.type != kCustodyKeep)
+                    next.push_back({ i.type, i.slot, str(i.label) });
+                else if (i.index < custodies.size())
+                    next.push_back(custodies[i.index]);
+                else
+                    return error(Errc::Malformed);
+            }
+            received.push_back(r);
+            custodies = next;
+            return encodeReply(out, op, h.id, EmptyReply{});
         }
         if (std::holds_alternative<LockRequest>(request)) {
             locked = true;
@@ -289,6 +340,9 @@ struct Window
     std::optional<EntryFields> nextEntry;
     QString nextName;
     bool answer = true;
+    std::optional<QList<Choice>> nextCustodies;
+    QList<Custody> shownCustodies;
+    Machine shownMachine;
     Window()
     {
         w.setConfirm([this](const QString &, const QString &text) {
@@ -297,6 +351,11 @@ struct Window
         });
         w.setEditEntry([this](const EntryFields &, bool) { return std::exchange(nextEntry, std::nullopt); });
         w.setAskName([this](const QString &, const QString &, const QString &) { return nextName; });
+        w.setEditCustodies([this](const QList<Custody> &current, const Machine &machine) {
+            shownCustodies = current;
+            shownMachine = machine;
+            return std::exchange(nextCustodies, std::nullopt);
+        });
         w.resize(980, 620);
         w.show();
     }
@@ -485,7 +544,7 @@ TEST_CASE("The pages: no B.Secret, no vault, refused, and locked from elsewhere 
         broker.noVault = true;
         Window win;
         REQUIRE(win.w.start());
-        REQUIRE(waitFor([&] { return win.w.pageText().contains(QStringLiteral("No vault yet")); }));
+        REQUIRE(waitFor([&] { return win.w.showsSetup(); }));
         CHECK(broker.got(Op::ManagerList).empty());
     }
     {
@@ -561,6 +620,151 @@ TEST_CASE("The entry dialog: new needs a label, a group and a value; an edit lea
     const QString pw = EntryDialog::generatePassword();
     CHECK(pw.size() == 20);
     CHECK(pw != EntryDialog::generatePassword());
+}
+
+TEST_CASE("No vault: the setup page offers the card's P-384 slots, the TPM, a passphrase, a recovery key; Enrol")
+{
+    FakeBroker broker;
+    broker.noVault = true;
+    broker.tpm = true;
+    broker.cardKeys = { { 0x82, 0x14 }, { 0x83, 0x11 }, { 0x84, 0x14 } };
+    Window win;
+    REQUIRE(win.w.start());
+    REQUIRE(waitFor([&] { return win.w.showsSetup() && win.w.setupPage()->cardBoxes().size() == 3; }));
+    SetupPage *page = win.w.setupPage();
+    const auto boxes = page->cardBoxes();
+    CHECK(boxes[0]->isChecked()); // E6: the first P-384 key and the recovery key
+    CHECK(boxes[0]->isEnabled());
+    CHECK_FALSE(boxes[1]->isEnabled()); // a P-256 key
+    CHECK(boxes[1]->text().contains(QStringLiteral("P-256")));
+    CHECK_FALSE(boxes[2]->isChecked());
+    CHECK(page->recoveryBox()->isChecked());
+    CHECK(page->tpmBox()->isEnabled());
+    CHECK_FALSE(page->tpmBox()->isChecked());
+    CHECK_FALSE(page->passphraseBox()->isChecked());
+    CHECK(broker.got(Op::CardInfo).size() == 1);
+    // The label for slot 82, and a passphrase too.
+    auto edits = page->findChildren<QLineEdit *>();
+    QLineEdit *label = *std::ranges::find_if(edits, [](QLineEdit *e) { return e->isEnabled() && e->isVisible(); });
+    label->setText(QStringLiteral("work"));
+    page->passphraseBox()->setChecked(true);
+    win.render("setup");
+    // Nothing chosen: no vault to create.
+    for (QCheckBox *b : { boxes[0], page->passphraseBox(), page->recoveryBox() })
+        b->setChecked(false);
+    CHECK_FALSE(page->createButton()->isEnabled());
+    for (QCheckBox *b : { boxes[0], page->passphraseBox(), page->recoveryBox() })
+        b->setChecked(true);
+    // The 2 s Status poll leaves the page (and the choices) alone.
+    waitFor([] { return false; }, 2300);
+    CHECK(label->text() == QStringLiteral("work"));
+
+    page->createButton()->click();
+    REQUIRE(waitFor([&] { return broker.got(Op::Enrol).size() == 1; }));
+    CHECK(broker.got(Op::Enrol)[0].custodies
+          == std::vector<FakeCustody>{
+                  { kCustodyPiv, 0x82, "work" }, { kCustodyPassphrase, 0, {} }, { kCustodyRecovery, 0, {} } });
+    // Created: the window opens it.
+    REQUIRE(waitFor([&] { return win.w.showsEntries(); }));
+    CHECK(win.w.custodies().size() == 3);
+
+    // No card, no TPM: said so; the rest stays.
+    FakeBroker none;
+    none.noVault = true;
+    none.cardPresent = false;
+    Window bare;
+    REQUIRE(bare.w.start());
+    REQUIRE(waitFor([&] { return bare.w.showsSetup() && !none.got(Op::CardInfo).empty(); }));
+    waitFor([] { return false; }, 200);
+    CHECK(bare.w.setupPage()->cardBoxes().isEmpty());
+    CHECK_FALSE(bare.w.setupPage()->tpmBox()->isEnabled());
+    const auto labels = bare.w.setupPage()->findChildren<QLabel *>();
+    CHECK(std::ranges::any_of(labels, [](QLabel *l) { return l->text().contains(QStringLiteral("No smart card")); }));
+    CHECK(bare.w.setupPage()->createButton()->isEnabled()); // the recovery key alone
+    bare.render("setup-nocard");
+}
+
+TEST_CASE("Custodies: the dialog is handed the vault's list and the machine; its choice goes out as one CustodySet")
+{
+    FakeBroker broker;
+    fill(broker);
+    broker.cardKeys = { { 0x83, 0x14 }, { 0x84, 0x14 } };
+    Window win;
+    REQUIRE(win.w.start());
+    REQUIRE(waitFor([&] { return win.w.model()->rowCount() == 4; }));
+    // Refresh (F5) lists again what programs stored meanwhile (it did not, live in stage 2).
+    broker.add("exe:/usr/bin/secret-tool", "default", "stored later", "v");
+    const auto actions = win.w.findChildren<QAction *>();
+    (*std::ranges::find_if(actions, [](QAction *a) { return a->text() == QStringLiteral("Refresh"); }))->trigger();
+    REQUIRE(waitFor([&] { return win.w.model()->rowCount() == 5; }));
+
+    // Kept recovery first, a passphrase added, the card removed.
+    win.nextCustodies = QList<Choice>{ { 1, { kCustodyRecovery, 0, {} } }, { -1, { kCustodyPassphrase, 0, {} } } };
+    win.w.editCustodies();
+    REQUIRE(waitFor([&] { return broker.got(Op::CustodySet).size() == 1; }));
+    CHECK(win.shownCustodies.size() == 2);
+    CHECK(win.shownCustodies[0].label == QStringLiteral("work card"));
+    CHECK(win.shownMachine.cardRead);
+    CHECK(win.shownMachine.keys.size() == 2);
+    CHECK(broker.got(Op::CustodySet)[0].custodies
+          == std::vector<FakeCustody>{ { kCustodyKeep, 1, {} }, { kCustodyPassphrase, 0, {} } });
+    REQUIRE(waitFor([&] { return win.w.custodies().size() == 2 && win.w.custodies()[1].type == kCustodyPassphrase; }));
+
+    // Cancelled: nothing sent.
+    win.w.editCustodies();
+    waitFor([] { return false; }, 300);
+    CHECK(broker.got(Op::CustodySet).size() == 1);
+}
+
+TEST_CASE("The custodies dialog: add, remove, change, move; what a change costs; the last custody stays")
+{
+    const QList<Custody> current{ { kCustodyPiv, 0x83, QStringLiteral("work") },
+                                  { kCustodyPassphrase, 0, {} },
+                                  { kCustodyRecovery, 0, {} } };
+    Machine machine;
+    machine.cardRead = machine.card = true;
+    machine.keys = { { 0x83, 0x14 }, { 0x84, 0x14 } };
+    CustodyDialog d(current, machine);
+    CHECK_FALSE(d.changed());
+    CHECK(d.note().contains(QStringLiteral("No change")));
+
+    // An addition and a new order: no new master.
+    d.addCard(0x84, QStringLiteral("spare"));
+    for (int row = 3; row > 0; --row)
+        d.move(row, -1); // to the top
+    CHECK(d.changed());
+    CHECK_FALSE(d.rotates());
+    CHECK(d.choices()[0].keep == -1);
+    CHECK(d.choices()[0].custody.slot == 0x84);
+    CHECK(d.choices()[1].keep == 0);
+    CHECK_FALSE(d.note().contains(QStringLiteral("new master")));
+    CHECK(d.note().contains(QStringLiteral("master key stays")));
+    CHECK_FALSE(d.note().contains(QStringLiteral("recovery key"))); // only a card added: nothing more to ask
+    d.addNew(kCustodyPassphrase); // one passphrase only
+    CHECK(d.choices().size() == 4);
+
+    // Changing the passphrase: a removal, so a new master; the note says what will be asked.
+    d.changeAt(2);
+    CHECK(d.choices()[2].keep == -1);
+    CHECK(d.rotates());
+    CHECK(d.note().contains(QStringLiteral("new master")));
+    CHECK(d.note().contains(QStringLiteral("passphrase")));
+    CHECK(d.note().contains(QStringLiteral("recovery key, typed again, or a new one")));
+    d.changeAt(0); // a card has nothing to change
+    CHECK(d.choices()[0].keep == -1);
+    CHECK(d.choices()[0].custody.type == kCustodyPiv);
+    d.show();
+    QCoreApplication::processEvents();
+    d.grab().save(QStringLiteral(BSECRET_TEST_RENDERS "/manager-custodies.png"));
+
+    // Removing down to one: the last stays.
+    CustodyDialog one({ { kCustodyRecovery, 0, {} }, { kCustodyPassphrase, 0, {} } }, Machine{});
+    one.removeAt(1);
+    CHECK(one.rotates());
+    CHECK(one.note().contains(QStringLiteral("Removed or changed: passphrase")));
+    one.removeAt(0);
+    CHECK(one.choices().size() == 1);
+    CHECK(one.choices()[0].custody.type == kCustodyRecovery);
 }
 
 int main(int argc, char **argv)

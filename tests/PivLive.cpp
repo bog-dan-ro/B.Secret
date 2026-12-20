@@ -3,6 +3,7 @@
 //   bsecret-piv-live [--readonly] [--record FILE] < pin
 //   bsecret-piv-live --sign [--record FILE] < pin: the SSH agent's card operations on slot 9A instead
 //   (readAuthKey, pinTries, signAuth of a fixed message's SHA-384, the signature checked on the host).
+//   bsecret-piv-live --slots [--record FILE]: the manager's CardInfo, GET METADATA of the retired slots (no PIN).
 // readSlotKey, wrap a random master (host only), pinTries, unwrap (VERIFY + GENERAL
 // AUTHENTICATE, card reset), pinTries again: the PIN must not be verified any more.
 // Test-card rules: no VERIFY unless the counter is full (5, PivApplet's default), one VERIFY,
@@ -93,6 +94,28 @@ int sign(ByteView pin, const char *record)
     return ok ? 0 : 1;
 }
 
+// The manager's setup (handoff 10, stage 2): which retired slots hold a key. No PIN, no try spent.
+int slots(const char *record)
+{
+    piv::PcscTransport pcsc;
+    test::RecordingTransport card(pcsc);
+    const auto t0 = Clock::now();
+    auto keys = piv::retiredSlots(card);
+    if (!keys)
+        return failed("retired slots", keys.error());
+    std::printf("  %-28s %8.1f ms  %zu slots hold a key\n", "retired slots (one session)", since(t0), keys->size());
+    for (const piv::SlotAlg &k : *keys)
+        std::printf("    slot %02X  alg %02X%s\n", k.slot, k.alg, k.alg == 0x14 ? " (P-384)" : "");
+    if (record) {
+        test::Transcript t;
+        t.events = card.events;
+        std::ofstream(record) << test::formatTranscript(t);
+        std::printf("  transcript written to %s\n", record);
+    }
+    std::puts("PASSED");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -100,20 +123,25 @@ int main(int argc, char **argv)
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     bool readonly = false;
     bool signMode = false;
+    bool slotsMode = false;
     const char *record = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--readonly"))
             readonly = true;
         else if (!std::strcmp(argv[i], "--sign"))
             signMode = true;
+        else if (!std::strcmp(argv[i], "--slots"))
+            slotsMode = true;
         else if (!std::strcmp(argv[i], "--record") && i + 1 < argc)
             record = argv[++i];
         else {
-            std::fprintf(stderr, "usage: %s [--readonly | --sign] [--record FILE] < pin\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--readonly | --sign | --slots] [--record FILE] < pin\n", argv[0]);
             return 2;
         }
     }
     secureArena();
+    if (slotsMode)
+        return slots(record);
     std::printf("uid %d, slot %02X, %s\n", getuid(), kSlot, readonly ? "read-only (no VERIFY)" : "round trip");
 
     auto pin = secureArena().allocate(16);

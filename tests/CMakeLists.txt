@@ -21,8 +21,16 @@ add_dependencies(bsecret-test-identity bsecret-peer-helper)
 bsecret_test(bsecret-test-proto ProtoTests.cpp)
 target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 
-bsecret_test(bsecret-test-core CardWatchTests.cpp CoreTests.cpp ManagerCoreTests.cpp SshCoreTests.cpp SsoCoreTests.cpp)
+bsecret_test(bsecret-test-core CardWatchTests.cpp CoreTests.cpp CustodyCoreTests.cpp ManagerCoreTests.cpp
+             SshCoreTests.cpp SsoCoreTests.cpp)
 target_link_libraries(bsecret-test-core PRIVATE bsecret_core PkgConfig::sodium OpenSSL::Crypto)
+if(BSECRET_HAVE_TPM)
+    # The TPM custody through CustodySet, against a fresh swtpm (skipped without swtpm).
+    target_compile_definitions(bsecret-test-core PRIVATE BSECRET_HAVE_TPM)
+    add_test(NAME bsecret-test-core-tpm COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/with-swtpm.sh $<TARGET_FILE:bsecret-test-core>
+             "--test-case=*swtpm*")
+    set_tests_properties(bsecret-test-core-tpm PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # The core's confinement, one case per restriction, in forked children; and the broker's flags.
 bsecret_test(bsecret-test-confine ConfineTests.cpp)

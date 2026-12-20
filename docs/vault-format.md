@@ -75,6 +75,26 @@ case-insensitive and ignores `-` and spaces; the two padding bits must be zero.
 Removing a recipient must rotate M; without rotation an old copy of the file plus the removed
 secret still opens the current master.
 
+### Removing a recipient (decision 5)
+
+The core does it in one write (native `CustodySet`, [protocols.md](protocols.md)); a change of a PIN,
+passphrase or recovery key is a removal and a new recipient. A new random M′ replaces M, and:
+
+- every entry's wrapped DK is unwrapped with K_owner(o) under M and wrapped again with K_owner(o)
+  under M′, with a fresh nonce; DK, the records and their record versions stay as they are, and so
+  do the vault id and the secret ids (16 ms per 1000 entries on the blade, measured in handoff 10);
+- each kept card recipient is wrapped again to the public point it holds, with a new ephemeral key
+  (no card, no PIN);
+- every other kept recipient is made again for M′, since its KEK cannot be had without the secret:
+  a TPM recipient gets a new sealed object under a PIN typed again, a passphrase recipient a new
+  salt under a passphrase typed again (each may be a new one), and a recovery recipient a new salt
+  under the old key retyped — checked by unwrapping the old recipient to M — or under a new key;
+- the index, the FileMAC and the header are written under M′ as on every write (epoch + 1).
+
+The old file still opens with the removed secret, to the old M, and shows the entries as they were
+then; nothing from it opens the new file. Recipients only added, or put in another order, keep M:
+the new ones wrap the current M.
+
 ## Key schedule
 
 All HKDF-SHA256 from M with salt = vault_id:

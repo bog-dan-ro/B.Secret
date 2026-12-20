@@ -55,23 +55,6 @@ std::string utf8(const QString &s)
     return s.toStdString();
 }
 
-QString custodyText(const proto::CustodyInfo &c)
-{
-    const QString label = QString::fromUtf8(c.label.data(), static_cast<qsizetype>(c.label.size()));
-    switch (c.type) {
-    case proto::kCustodyPiv:
-        return label.isEmpty() ? MainWindow::tr("card slot %1").arg(c.slot, 2, 16, QLatin1Char('0'))
-                               : MainWindow::tr("card slot %1 “%2”").arg(c.slot, 2, 16, QLatin1Char('0')).arg(label);
-    case proto::kCustodyTpm:
-        return MainWindow::tr("TPM");
-    case proto::kCustodyPassphrase:
-        return MainWindow::tr("passphrase");
-    case proto::kCustodyRecovery:
-        return MainWindow::tr("recovery key");
-    }
-    return MainWindow::tr("custody %1").arg(c.type);
-}
-
 QString errorText(const Error &e)
 {
     switch (e.code) {
@@ -130,6 +113,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_askName = [this](const QString &title, const QString &label, const QString &initial) {
         return QInputDialog::getText(this, title, label, QLineEdit::Normal, initial).trimmed();
     };
+    m_editCustodies = [this](const QList<Custody> &current, const Machine &machine) -> std::optional<QList<Choice>> {
+        CustodyDialog dialog(current, machine, this);
+        if (dialog.exec() != QDialog::Accepted || !dialog.changed())
+            return std::nullopt;
+        return dialog.choices();
+    };
     buildUi();
     connect(m_connection, &Connection::closed, this, [this] {
         clear();
@@ -165,6 +154,10 @@ void MainWindow::buildUi()
     toolbar->addSeparator();
     m_lock = toolbar->addAction(QIcon::fromTheme(QStringLiteral("object-locked")), tr("Lock"), this, &MainWindow::lock);
     m_lock->setShortcut(Qt::CTRL | Qt::Key_L);
+    m_custodies = toolbar->addAction(QIcon::fromTheme(QStringLiteral("dialog-password")), tr("Custodies"), this,
+                                     &MainWindow::editCustodies);
+    m_custodies->setToolTip(tr("What opens your vault: cards, TPM, passphrase, recovery key"));
+    m_custodies->setEnabled(false);
     m_sso = toolbar->addAction(tr("Single sign-on"));
     m_sso->setCheckable(true);
     m_sso->setToolTip(tr("Let programs started from the applications menu fetch the secrets you allowed “always” "
@@ -178,7 +171,11 @@ void MainWindow::buildUi()
     });
     m_refresh = new QAction(tr("Refresh"), this);
     m_refresh->setShortcut(QKeySequence::Refresh);
-    connect(m_refresh, &QAction::triggered, this, [this] { refreshStatus(true); });
+    connect(m_refresh, &QAction::triggered, this, [this] {
+        if (m_loaded)
+            list(0, 0, {}); // what programs stored meanwhile
+        refreshStatus(true);
+    });
     addAction(m_refresh);
     auto *copy = new QAction(tr("Copy secret"), this);
     copy->setShortcut(QKeySequence::Copy);
@@ -299,9 +296,15 @@ void MainWindow::buildUi()
     pageLayout->addWidget(m_pageButton, 0, Qt::AlignHCenter);
     pageLayout->addStretch();
 
+    m_setup = new SetupPage;
+    connect(m_setup, &SetupPage::create, this, &MainWindow::enrol);
+    connect(m_setup, &SetupPage::lookAgain, this,
+            [this] { lookAtCard([this](const Machine &m) { m_setup->setMachine(m); }); });
+
     m_pages = new QStackedWidget;
     m_pages->addWidget(split);
     m_pages->addWidget(page);
+    m_pages->addWidget(m_setup);
     setCentralWidget(m_pages);
 
     m_poll = new QTimer(this);
@@ -344,8 +347,95 @@ void MainWindow::showPage(const QString &title, const QString &text, const QStri
     m_pageButton->setVisible(!button.isEmpty());
     m_pageAction = std::move(action);
     m_pages->setCurrentIndex(1);
-    for (QAction *a : { m_newEntry, m_newGroup, m_edit, m_delete })
+    for (QAction *a : { m_newEntry, m_newGroup, m_edit, m_delete, m_custodies })
         a->setEnabled(false);
+}
+
+// No vault yet: the setup page, with what the card holds (read without a PIN) and whether there is a TPM.
+void MainWindow::showSetup()
+{
+    m_pages->setCurrentWidget(m_setup);
+    for (QAction *a : { m_newEntry, m_newGroup, m_edit, m_delete, m_custodies })
+        a->setEnabled(false);
+    lookAtCard([this](const Machine &m) { m_setup->setMachine(m); });
+}
+
+bool MainWindow::showsSetup() const
+{
+    return m_pages->currentWidget() == m_setup;
+}
+
+void MainWindow::lookAtCard(std::function<void(const Machine &)> use)
+{
+    m_connection->call(proto::CardInfoRequest{}, [this, use = std::move(use)](const Result<proto::DecodedReply> &r) {
+        Machine m;
+        m.tpm = m_status.tpm;
+        if (r && !r->status) {
+            const auto &info = std::get<proto::CardInfoReply>(r->body);
+            m.cardRead = true;
+            m.card = info.present;
+            for (const proto::CardSlot &k : info.keys)
+                m.keys.append(k);
+        }
+        use(m);
+    });
+}
+
+// Enrol with the setup page's choices: B.QS confirms them, asks for a TPM PIN or a passphrase and shows the recovery
+// key; the window then opens the vault (and B.QS asks for the manager's access).
+void MainWindow::enrol()
+{
+    const QList<Custody> wanted = m_setup->wanted();
+    if (wanted.isEmpty())
+        return;
+    std::vector<std::string> labels;
+    labels.reserve(static_cast<size_t>(wanted.size()));
+    proto::EnrolRequest r;
+    for (const Custody &c : wanted) {
+        labels.push_back(utf8(c.label));
+        r.recipients.push_back({ c.type, c.slot, labels.back() });
+    }
+    m_setup->setBusy(true);
+    statusBar()->showMessage(tr("Answer B.Secret's questions to create your vault."));
+    m_connection->call(r, [this](const Result<proto::DecodedReply> &reply) {
+        m_setup->setBusy(false);
+        if (!reply || reply->status)
+            return showError(tr("The vault was not created"), reply ? *reply->status : reply.error());
+        statusBar()->showMessage(tr("Your vault is created."), 5000);
+        refreshStatus(true);
+    });
+}
+
+void MainWindow::editCustodies()
+{
+    lookAtCard([this](const Machine &machine) {
+        if (const auto wanted = m_editCustodies ? m_editCustodies(m_status.list, machine) : std::nullopt)
+            setCustodies(*wanted);
+    });
+}
+
+// CustodySet: B.QS lists the change and asks for whatever it needs; one commit, or nothing.
+void MainWindow::setCustodies(const QList<Choice> &wanted)
+{
+    std::vector<std::string> labels;
+    labels.reserve(static_cast<size_t>(wanted.size()));
+    proto::CustodySetRequest r;
+    for (const Choice &c : wanted) {
+        if (c.keep >= 0) {
+            r.items.push_back({ proto::kCustodyKeep, static_cast<uint8_t>(c.keep), 0, {} });
+            continue;
+        }
+        labels.push_back(utf8(c.custody.label));
+        r.items.push_back({ c.custody.type, 0, c.custody.slot, labels.back() });
+    }
+    statusBar()->showMessage(tr("Answer B.Secret's questions to change your custodies."));
+    m_connection->call(r, [this](const Result<proto::DecodedReply> &reply) {
+        if (!reply || reply->status)
+            showError(tr("The custodies were not changed"), reply ? *reply->status : reply.error());
+        else
+            statusBar()->showMessage(tr("Your custodies are changed."), 5000);
+        refreshStatus(false);
+    });
 }
 
 bool MainWindow::showsEntries() const
@@ -375,19 +465,24 @@ void MainWindow::refreshStatus(bool openIfClosed)
         m_status.reached = true;
         m_status.locked = s.locked;
         m_status.sso = s.sso;
+        m_status.tpm = s.tpm;
         m_status.custodies.clear();
-        for (const proto::CustodyInfo &c : s.custodies)
-            m_status.custodies.append(custodyText(c));
+        m_status.list.clear();
+        for (const proto::CustodyInfo &c : s.custodies) {
+            const Custody custody{ c.type, c.slot,
+                                   QString::fromUtf8(c.label.data(), static_cast<qsizetype>(c.label.size())) };
+            m_status.list.append(custody);
+            m_status.custodies.append(custodyText(custody));
+        }
         m_sso->setChecked(s.sso);
         m_sso->setEnabled(!s.custodies.empty());
-        m_lock->setEnabled(!s.locked);
+        m_lock->setEnabled(!s.locked && !s.custodies.empty());
         updateStatusBar();
         if (s.custodies.empty()) {
             clear();
-            return showPage(tr("No vault yet"),
-                            tr("B.Secret has no vault for you yet. Create one with your card and a recovery key, "
-                               "for example: bsecret enrol --card 83:work --recovery"),
-                            tr("Check again"), [this] { refreshStatus(true); });
+            if (!showsSetup())
+                showSetup();
+            return;
         }
         if (s.locked && m_loaded)
             clear();
@@ -471,6 +566,7 @@ void MainWindow::loaded(QList<Item> items)
     m_newEntry->setEnabled(true);
     m_newGroup->setEnabled(true);
     m_lock->setEnabled(true);
+    m_custodies->setEnabled(true);
     rebuildSections();
     if (keep) {
         for (int row = 0; row < m_model->rowCount(); ++row) {

@@ -81,6 +81,13 @@ private:
     Result<ByteView> managerPut(const proto::Peer &peer, const proto::Header &h, const proto::ManagerPutRequest &r);
     Result<ByteView> managerChange(const proto::Peer &peer, const proto::Header &h,
                                    const proto::ManagerChangeRequest &r);
+    // The vault's custodies (Custody.cpp): a manager operation, after the gate, the unlock and the grant, and always
+    // B.QS's ConfirmCustody prompt. A removed custody makes a new master (decision 5). recoveryAgain: a recovery key
+    // through it, retyped or new (how: "retyped" or "new").
+    Result<ByteView> custodySet(const proto::Peer &peer, const proto::Header &h, const proto::CustodySetRequest &r);
+    Result<vault::Recipient> recoveryAgain(const vault::Recipient &old, crypto::Key master, const char *&how);
+    // What the card holds, read without a PIN: behind the gate only, since the setup needs it before any vault exists.
+    Result<ByteView> cardInfo(const proto::Header &h);
     // B.Secret's SSH agent (Ssh.cpp): the card's key, a signature after consent. Need no vault.
     Result<ByteView> sshIdentities(const proto::Header &h);
     Result<ByteView> sshSign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r);

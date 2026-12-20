@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <ctime>
 #include <limits>
+#include <map>
 #include <string_view>
 
 namespace bsecret::vault {
@@ -374,6 +375,42 @@ Result<void> setSecret(Vault &vault, crypto::Key master, ByteView owner, const S
         return std::unexpected(sealed.error());
     next.modified = static_cast<uint64_t>(std::time(nullptr));
     *entry = std::move(next);
+    return {};
+}
+
+Result<void> rewrapKeys(Vault &vault, crypto::Key from, crypto::Key to)
+{
+    // K_owner under both masters once per owner (two arena slots each; a vault's owners are its programs), and the new
+    // wraps aside until every entry has one.
+    std::map<Bytes, std::pair<SecureBuffer, SecureBuffer>> keys;
+    std::vector<std::array<uint8_t, kWrapSize>> wrapped(vault.entries.size());
+    auto dataKey = secureArena().allocate(crypto::kKeySize);
+    if (!dataKey)
+        return fail(Errc::ArenaFull);
+    for (size_t i = 0; i < vault.entries.size(); ++i) {
+        const Entry &e = vault.entries[i];
+        auto k = keys.find(e.owner);
+        if (k == keys.end()) {
+            auto oldKey = ownerKey(from, vault.id, e.owner);
+            auto newKey = ownerKey(to, vault.id, e.owner);
+            if (!oldKey || !newKey)
+                return fail(Errc::ArenaFull);
+            k = keys.emplace(e.owner, std::pair{ std::move(*oldKey), std::move(*newKey) }).first;
+        }
+        const Bytes aad = keyAad(vault.id, e.owner, e.id);
+        const ByteView old = e.wrappedKey;
+        if (!crypto::aeadDecrypt(dataKey->span(), old.subspan(crypto::kNonceSize), aad, old.first<crypto::kNonceSize>(),
+                                 k->second.first.span().first<crypto::kKeySize>()))
+            return fail(Errc::AuthFailed);
+        std::array<uint8_t, crypto::kNonceSize> nonce;
+        crypto::randomBytes(nonce);
+        const Bytes sealed =
+                crypto::aeadEncrypt(dataKey->span(), aad, nonce, k->second.second.span().first<crypto::kKeySize>());
+        std::ranges::copy(nonce, wrapped[i].begin());
+        std::ranges::copy(sealed, wrapped[i].begin() + crypto::kNonceSize);
+    }
+    for (size_t i = 0; i < vault.entries.size(); ++i)
+        vault.entries[i].wrappedKey = wrapped[i];
     return {};
 }
 

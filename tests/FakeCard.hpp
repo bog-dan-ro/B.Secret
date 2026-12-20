@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <memory>
 #include <openssl/core_names.h>
 #include <openssl/ec.h>
@@ -35,6 +36,7 @@ public:
     bool verified = false;
     bool present = true;
     bool authKey = true; // whether 9A holds a key
+    std::map<uint8_t, uint8_t> others; // more retired slots holding a key: slot -> algorithm (GET METADATA only)
     int opens = 0, verifies = 0, signatures = 0, resets = 0;
     // The reader as presence() sees it: its count of card events, whether it can tell at all, a failing check.
     uint32_t events = 0;
@@ -121,6 +123,8 @@ private:
         if (std::ranges::equal(c, select))
             return sw(0x9000);
         if (c.size() == 4 && c[1] == 0xF7) { // GET METADATA
+            if (const auto other = others.find(c[3]); other != others.end())
+                return sw(0x9000, { 0x01, 0x01, other->second });
             if ((c[3] != 0x9A || !authKey) && c[3] != 0x82)
                 return sw(0x6A88);
             const Point &p = c[3] == 0x9A ? authPoint : kmPoint;

@@ -10,6 +10,8 @@
 #include "ApduTransport.hpp"
 #include "vault/Recipient.hpp"
 
+#include <vector>
+
 namespace bsecret::piv {
 
 struct SlotKey
@@ -22,6 +24,16 @@ struct SlotKey
 // Card session (no reset): SELECT, GET METADATA of the slot. A P-384 key with a valid public point;
 // any other key is Unsupported.
 Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot);
+
+// Card session (no reset, no PIN): SELECT, then GET METADATA of every retired slot, 0x82..0x95. The slots that hold
+// a key, with the algorithm the card reports for each (0x14: P-384); a slot the card leaves empty (no algorithm, or
+// 0, in its metadata) or does not have (6A88, 6A86) is left out. For the manager's setup (handoff 10).
+struct SlotAlg
+{
+    uint8_t slot = 0;
+    uint8_t alg = 0;
+};
+Result<std::vector<SlotAlg>> retiredSlots(ApduTransport &card);
 
 // The PIV AUTH key (slot 9A), which B.Secret's SSH agent signs with (handoff 05, B): as readSlotKey.
 // The vault never uses 9A; only these two functions touch it.

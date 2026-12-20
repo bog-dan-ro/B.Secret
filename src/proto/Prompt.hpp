@@ -26,6 +26,10 @@ constexpr uint16_t kConfirmSsoPrompt = 0x0209;
 // The manager (handoff 10, docs/manager.md): may the B.Secret manager see and change every program's entries until
 // the vault locks?
 constexpr uint16_t kManagerAccessPrompt = 0x020A;
+// The vault's custodies (handoff 10, stage 2): the change the manager asks for, and a recovery key the vault keeps
+// through a new master. (0x020B is the card's, stage 3.)
+constexpr uint16_t kConfirmCustodyPrompt = 0x020C;
+constexpr uint16_t kRecoveryChoicePrompt = 0x020D;
 constexpr size_t kMaxProgram = 4096; // a launch record's program path
 constexpr size_t kMaxPin = 64;
 constexpr int16_t kTriesUnknown = -1;
@@ -119,9 +123,39 @@ struct ManagerAccessPrompt
 {
     std::string_view exe; // u16 length: the manager
 };
-using Prompt =
-        std::variant<UnlockPrompt, ConsentPrompt, StateNote, ConfirmEnrolPrompt, NewSecretPrompt, ShowSecretPrompt,
-                     AskPrompt, SshSignPrompt, LaunchQuery, ConfirmSsoPrompt, ManagerAccessPrompt>;
+// A change of the vault's custodies (native CustodySet): B.Secret's own prompt, every line of the change, answered with
+// a Consent (anything but Deny = yes). rotate: something is removed, so the vault gets a new master key and every
+// custody but the cards is entered again in the prompts that follow.
+enum class CustodyChange : uint8_t {
+    Kept = 1,
+    Added = 2,
+    Removed = 3,
+};
+constexpr size_t kMaxCustodyLines = 32; // 16 kept or added, 16 removed
+struct CustodyLine
+{
+    CustodyChange change = CustodyChange::Kept;
+    uint16_t custody = 0; // the recipient type
+    std::string_view label; // u8 length: a card's
+};
+struct ConfirmCustodyPrompt
+{
+    std::string_view exe; // u16 length: who asks (the manager)
+    bool rotate = false;
+    std::vector<CustodyLine> lines; // 1..kMaxCustodyLines: the custodies after the change in their order, then the
+    // removed ones
+};
+// A new master key and a vault that had a recovery key: retype it to keep it, or get a new one (Bogdan's review of
+// handoff 10 § 9). Answered with an UnlockAnswer: cancelled; empty = a new key, generated and shown with ShowSecret;
+// else the key typed, which the core checks against the vault's recovery recipient. again: the last one typed was not
+// it.
+struct RecoveryChoicePrompt
+{
+    bool again = false;
+};
+using Prompt = std::variant<UnlockPrompt, ConsentPrompt, StateNote, ConfirmEnrolPrompt, NewSecretPrompt,
+                            ShowSecretPrompt, AskPrompt, SshSignPrompt, LaunchQuery, ConfirmSsoPrompt,
+                            ManagerAccessPrompt, ConfirmCustodyPrompt, RecoveryChoicePrompt>;
 
 uint16_t typeOf(const Prompt &prompt);
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt);
@@ -132,9 +166,10 @@ struct DecodedPrompt
 };
 Result<DecodedPrompt> decodePrompt(ByteView message);
 
-// B.QS's answers: the reply header and status, then the answer. Unlock, NewSecret and Ask take an
-// UnlockAnswer (Ask: also for a confirmation, yes = not cancelled, with no bytes); Consent, ConfirmEnrol,
-// ShowSecret, ConfirmSso and ManagerAccess a Consent (anything but Deny = yes); SshSign an SshAnswer; Launch a LaunchAnswer.
+// B.QS's answers: the reply header and status, then the answer. Unlock, NewSecret, Ask and RecoveryChoice take an
+// UnlockAnswer (Ask: also for a confirmation, yes = not cancelled, with no bytes; RecoveryChoice: no bytes = a new
+// key); Consent, ConfirmEnrol, ShowSecret, ConfirmSso, ManagerAccess and ConfirmCustody a Consent (anything but Deny =
+// yes); SshSign an SshAnswer; Launch a LaunchAnswer.
 struct UnlockAnswer
 {
     bool cancelled = true;

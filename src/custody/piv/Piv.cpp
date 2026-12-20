@@ -188,6 +188,30 @@ Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot)
     return readKey(card, slot);
 }
 
+Result<std::vector<SlotAlg>> retiredSlots(ApduTransport &card)
+{
+    return inSession(card, false, [&]() -> Result<std::vector<SlotAlg>> {
+        if (auto selected = select(card); !selected)
+            return std::unexpected(selected.error());
+        std::vector<SlotAlg> slots;
+        uint8_t metadata[512];
+        for (unsigned slot = vault::kFirstRetiredSlot; slot <= vault::kLastRetiredSlot; ++slot) {
+            const uint8_t command[] = { 0x00, 0xF7, 0x00, static_cast<uint8_t>(slot) };
+            auto reply = exchange(card, command, metadata);
+            if (!reply)
+                return std::unexpected(reply.error());
+            if (reply->sw == 0x6A88 || reply->sw == 0x6A86)
+                continue; // a slot this card does not have
+            if (reply->sw != kOk)
+                return fail(Errc::CardStatus, reply->sw);
+            const auto alg = findTlv(ByteView(metadata, reply->length), 0x01);
+            if (alg && alg->size() == 1 && (*alg)[0] != 0)
+                slots.push_back({ static_cast<uint8_t>(slot), (*alg)[0] });
+        }
+        return slots;
+    });
+}
+
 Result<SlotKey> readAuthKey(ApduTransport &card)
 {
     return readKey(card, kAuthSlot);

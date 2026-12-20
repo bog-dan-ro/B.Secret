@@ -56,8 +56,10 @@ Result<ByteView> newSecret(Prompter &prompter, uint16_t custody)
     return secret.pin;
 }
 
-Result<vault::Recipient> make(const proto::WantedRecipient &w, const vault::VaultId &id, crypto::Key master,
-                              Prompter &prompter, const Custodies &c)
+} // namespace
+
+Result<vault::Recipient> newRecipient(const proto::WantedRecipient &w, const vault::VaultId &id, crypto::Key master,
+                                      Prompter &prompter, const Custodies &c)
 {
     switch (w.type) {
     case proto::kCustodyPiv: {
@@ -101,8 +103,6 @@ Result<vault::Recipient> make(const proto::WantedRecipient &w, const vault::Vaul
     }
 }
 
-} // namespace
-
 Result<Enrolled> enrolVault(const proto::EnrolRequest &request, std::string_view exe, Prompter &prompter,
                             const Custodies &custodies)
 {
@@ -123,7 +123,7 @@ Result<Enrolled> enrolVault(const proto::EnrolRequest &request, std::string_view
     crypto::randomBytes(master->span());
     vault::Vault v = vault::newVault();
     for (const proto::WantedRecipient &w : request.recipients) {
-        auto r = make(w, v.id, master->span().first<crypto::kKeySize>(), prompter, custodies);
+        auto r = newRecipient(w, v.id, master->span().first<crypto::kKeySize>(), prompter, custodies);
         if (!r)
             return std::unexpected(r.error());
         v.recipients.push_back(std::move(*r));

@@ -32,37 +32,6 @@ std::vector<uint16_t> prompts(const std::vector<Seen> &seen)
     return t;
 }
 
-// The audit lines the core writes to stderr meanwhile (BSECRET_AUDIT's default before open()).
-struct Audit
-{
-    std::string path = "/tmp/bsecret-manager-audit-XXXXXX";
-    int saved = -1;
-    Audit()
-    {
-        const int fd = mkstemp(path.data());
-        REQUIRE(fd >= 0);
-        std::fflush(stderr);
-        saved = dup(2);
-        dup2(fd, 2);
-        ::close(fd);
-    }
-    std::string lines()
-    {
-        std::fflush(stderr);
-        std::ifstream in(path);
-        std::stringstream s;
-        s << in.rdbuf();
-        return s.str();
-    }
-    ~Audit()
-    {
-        std::fflush(stderr);
-        dup2(saved, 2);
-        ::close(saved);
-        ::unlink(path.c_str());
-    }
-};
-
 // A manager rig: unlocked, B.QS's record for the manager, the grant given.
 struct ManagerRig : Rig
 {

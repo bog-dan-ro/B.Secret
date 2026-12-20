@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // bsecret-manager's window (handoff 10, docs/manager.md): every program's entries by group and by program, the value
 // on request (masked, shown, copied), and create / edit / delete / move / un-mark, lock and single sign-on. B.Secret
-// asks the user once per manager process (B.QS's ManagerAccess prompt) before it lists anything.
+// asks the user once per manager process (B.QS's ManagerAccess prompt) before it lists anything. With no vault, the
+// setup page creates one; the custodies dialog changes what opens it (stage 2).
 #pragma once
 
+#include "Custodies.hpp"
 #include "EntryDialog.hpp"
 #include "EntryModel.hpp"
 
@@ -44,6 +46,9 @@ public:
     void setConfirm(Confirm confirm) { m_confirm = std::move(confirm); }
     void setEditEntry(EditEntry edit) { m_editEntry = std::move(edit); }
     void setAskName(AskName ask) { m_askName = std::move(ask); }
+    // The custodies dialog: the list wanted, or nothing (cancelled, or no change).
+    using EditCustodies = std::function<std::optional<QList<Choice>>(const QList<Custody> &current, const Machine &)>;
+    void setEditCustodies(EditCustodies edit) { m_editCustodies = std::move(edit); }
 
     // For tests and the status bar.
     EntryModel *model() const { return m_model; }
@@ -52,7 +57,10 @@ public:
     QStringList groups() const;
     QStringList programs() const;
     bool showsEntries() const;
+    bool showsSetup() const;
     QString pageText() const;
+    SetupPage *setupPage() const { return m_setup; }
+    QList<Custody> custodies() const { return m_status.list; }
 
     // The actions, also reachable from the toolbar and the context menus.
     void newEntry();
@@ -67,6 +75,8 @@ public:
     void deleteGroup(const QString &group);
     void lock();
     void selectRow(int sourceRow);
+    void enrol(); // the setup page's choices: Enrol
+    void editCustodies(); // the custodies dialog, then CustodySet
 
 private:
     struct Status
@@ -75,6 +85,8 @@ private:
         bool locked = true;
         bool sso = false;
         QStringList custodies; // for people: "card 83 “work”", "recovery key", ...
+        QList<Custody> list; // the same, as Status gave them
+        bool tpm = false;
     };
 
     void buildUi();
@@ -87,6 +99,9 @@ private:
     void showPage(const QString &title, const QString &text, const QString &button = {},
                   std::function<void()> action = {});
     void showError(const QString &what, const Error &error);
+    void showSetup();
+    void lookAtCard(std::function<void(const Machine &)> use);
+    void setCustodies(const QList<Choice> &wanted);
     void rebuildSections();
     void sectionChanged();
     void selectionChanged();
@@ -111,6 +126,7 @@ private:
     std::optional<proto::SecretId> m_reselect;
 
     QStackedWidget *m_pages = nullptr;
+    SetupPage *m_setup = nullptr;
     QLabel *m_pageTitle = nullptr;
     QLabel *m_pageText = nullptr;
     QPushButton *m_pageButton = nullptr;
@@ -135,6 +151,7 @@ private:
     QAction *m_delete = nullptr;
     QAction *m_lock = nullptr;
     QAction *m_sso = nullptr;
+    QAction *m_custodies = nullptr;
     QAction *m_refresh = nullptr;
     QTimer *m_poll = nullptr;
     QTimer *m_clipboard = nullptr;
@@ -142,6 +159,7 @@ private:
     Confirm m_confirm;
     EditEntry m_editEntry;
     AskName m_askName;
+    EditCustodies m_editCustodies;
 };
 
 } // namespace bsecret::manager

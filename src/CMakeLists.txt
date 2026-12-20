@@ -62,6 +62,7 @@ endif()
 add_library(bsecret_core STATIC
     core/Confine.cpp core/Confine.hpp
     core/Core.cpp core/Core.hpp
+    core/Custody.cpp
     core/Enrol.cpp core/Enrol.hpp
     core/Entries.hpp
     core/Manager.cpp
@@ -125,6 +126,7 @@ if(BSECRET_WITH_MANAGER)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
     add_library(bsecret_manager_ui STATIC
         manager/Connection.cpp manager/Connection.hpp
+        manager/Custodies.cpp manager/Custodies.hpp
         manager/EntryDialog.cpp manager/EntryDialog.hpp
         manager/EntryModel.cpp manager/EntryModel.hpp
         manager/MainWindow.cpp manager/MainWindow.hpp)
