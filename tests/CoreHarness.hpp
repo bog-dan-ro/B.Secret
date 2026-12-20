@@ -157,7 +157,8 @@ private:
                             s.always = p.always;
                         } else if constexpr (std::is_same_v<T, LaunchQuery>) {
                             s.inode = p.inode;
-                        } else if constexpr (std::is_same_v<T, ConfirmSsoPrompt>) {
+                        } else if constexpr (std::is_same_v<T, ConfirmSsoPrompt>
+                                             || std::is_same_v<T, ManagerAccessPrompt>) {
                             s.exe = p.exe;
                         } else if constexpr (std::is_same_v<T, StateNote>) {
                             s.locked = p.locked;

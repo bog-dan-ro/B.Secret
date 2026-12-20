@@ -63,7 +63,7 @@ bool protoSeeds(const std::string &dir)
                  SearchRequest{ "login", attrs }, GetRequest{ id }, DeleteRequest{ id },
                  HmacRequest{ id, view("data") }, DeriveRequest{ id, view("info"), 32 }, LockRequest{} })
         ok &= add(encodeRequest(buf, 1, r));
-    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 1, 3 } }));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { { 2, 0x83, "card" }, { 3, 0, {} } } }));
     ok &= add(encodeReply(buf, Op::Store, 1, StoreReply{ id }));
     ok &= add(encodeReply(buf, Op::Search, 1, SearchReply{ { item, item } }));
     ok &= add(encodeReply(buf, Op::Get, 1, GetReply{ view("value") }));
@@ -143,7 +143,7 @@ bool protoSeeds(const std::string &dir)
     // Single sign-on: the switch, the Status flag, the peer's check, B.QS's launch record, "always".
     ok &= add(encodeRequest(buf, 1, SsoRequest{ true }));
     ok &= add(encodeReply(buf, Op::Sso, 1, EmptyReply{}));
-    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 2, 5 }, true }));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { { 2, 0x82, {} }, { 5, 0, {} } }, true }));
     {
         const Bytes launched = { 'e', 'x', 'e', ':', '/', 'u', 's', 'r', '/', 'b', 'i', 'n', '/', 'b' };
         const Bytes get = { 4, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
@@ -156,6 +156,28 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodePrompt(buf, 10, ConfirmSsoPrompt{ "/usr/bin/bsecret" }));
     ok &= add(encodePrompt(buf, 11, ConsentPrompt{ "/usr/bin/balsa", "mail", 4, true }));
     ok &= add(encodeAnswer(buf, kConsentPrompt, 11, Consent::AllowAlways));
+    // The manager (handoff 10): its four ops, their replies, and B.QS's ManagerAccess prompt.
+    {
+        const SecretId mid{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        const Attributes mattrs{ { "host", "example" } };
+        ok &= add(encodeRequest(buf, 1, ManagerListRequest{ 0 }));
+        ok &= add(encodeRequest(buf, 1, ManagerGetRequest{ mid }));
+        ok &= add(encodeRequest(
+                buf, 1,
+                ManagerPutRequest{
+                        {}, kPutAll, "exe:/usr/bin/git", "web", "token", mattrs, "text/plain", view("value") }));
+        ok &= add(encodeRequest(
+                buf, 1, ManagerPutRequest{ mid, kPutLabel | kPutOwner, "exe:/usr/bin/b", {}, "l", {}, {}, {} }));
+        ok &= add(encodeRequest(buf, 1, ManagerChangeRequest{ ManagerAction::SetCollection, "work", { mid, mid } }));
+        ok &= add(encodeRequest(buf, 1, ManagerChangeRequest{ ManagerAction::Delete, {}, { mid } }));
+        const ManagerItem mitem{ "exe:/usr/bin/b", mid, "login", "mail", mattrs, "text/plain", 1, 2, 1 };
+        ok &= add(encodeReply(buf, Op::ManagerList, 1, ManagerListReply{ 5, 3, 2, { mitem, mitem } }));
+        ok &= add(encodeReply(buf, Op::ManagerGet, 1, GetReply{ view("value") }));
+        ok &= add(encodeReply(buf, Op::ManagerPut, 1, StoreReply{ mid }));
+        ok &= add(encodeReply(buf, Op::ManagerChange, 1, ManagerChangeReply{ 2 }));
+        ok &= add(encodePrompt(buf, 12, ManagerAccessPrompt{ "/usr/bin/bsecret-manager" }));
+        ok &= add(encodeAnswer(buf, kManagerAccessPrompt, 12, Consent::AllowOnce));
+    }
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;

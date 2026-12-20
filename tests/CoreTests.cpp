@@ -24,7 +24,14 @@ TEST_CASE("Status while locked lists the vault's custodies and prompts nothing")
     REQUIRE_FALSE(r.status);
     const auto &s = std::get<StatusReply>(r.body);
     CHECK(s.locked);
-    CHECK(s.custodies == std::vector<uint16_t>{ vault::kTypePivP384, vault::kTypeRecovery, vault::kTypePassphrase });
+    REQUIRE(s.custodies.size() == 3);
+    CHECK(s.custodies[0].type == vault::kTypePivP384);
+    CHECK(s.custodies[0].slot == 0x82); // a card's slot and label are plaintext in the file anyway
+    CHECK(s.custodies[0].label == "card");
+    CHECK(s.custodies[1].type == vault::kTypeRecovery);
+    CHECK(s.custodies[1].slot == 0);
+    CHECK(s.custodies[1].label.empty());
+    CHECK(s.custodies[2].type == vault::kTypePassphrase);
     CHECK(rig.bqs->seen().empty());
 }
 

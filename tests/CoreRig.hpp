@@ -23,6 +23,8 @@ struct Who
 };
 const Who kA{ "exe:/usr/bin/a", "/usr/bin/a" };
 const Who kB{ "exe:/usr/bin/b", "/usr/bin/b" };
+// The bsecret-manager every Rig's core answers the manager operations for (docs/manager.md).
+inline constexpr std::string_view kManagerExe = "/usr/bin/bsecret-manager";
 
 // A core on a VaultDir, with a fake B.QS on its prompt channel; call() is the broker.
 struct Rig
@@ -42,7 +44,8 @@ struct Rig
         auto prompter = core::Prompter::create(Fd(fds[0]));
         REQUIRE(prompter);
         // The cheapest Argon2id for a passphrase made at enrolment: the blade runs these tests too.
-        auto c = core::Core::open(vault.dir, std::move(*prompter), { card, std::nullopt, { 1, 8 } });
+        auto c = core::Core::open(vault.dir, std::move(*prompter), { card, std::nullopt, { 1, 8 } },
+                                  std::string(kManagerExe));
         REQUIRE(c);
         core = std::move(*c);
     }

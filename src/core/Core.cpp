@@ -2,6 +2,7 @@
 #include "Core.hpp"
 
 #include "Enrol.hpp"
+#include "Entries.hpp"
 
 #include "base/Audit.hpp"
 #include "identity/Identity.hpp"
@@ -21,22 +22,6 @@ struct Overload : F...
     using F::operator()...;
 };
 
-bool sameBytes(ByteView a, ByteView b)
-{
-    return std::ranges::equal(a, b);
-}
-
-bool uniqueNames(const proto::Attributes &a)
-{
-    for (size_t i = 0; i < a.size(); ++i) {
-        for (size_t j = i + 1; j < a.size(); ++j) {
-            if (a[i].name == a[j].name)
-                return false;
-        }
-    }
-    return true;
-}
-
 bool has(const std::vector<vault::Attribute> &in, std::string_view name, std::string_view value)
 {
     return std::ranges::any_of(in, [&](const vault::Attribute &a) { return a.name == name && a.value == value; });
@@ -49,19 +34,12 @@ bool sameAttributes(const std::vector<vault::Attribute> &a, const std::vector<va
             && std::ranges::all_of(a, [&](const vault::Attribute &x) { return has(b, x.name, x.value); });
 }
 
-proto::Attributes views(const std::vector<vault::Attribute> &in)
-{
-    proto::Attributes out;
-    for (const vault::Attribute &a : in)
-        out.push_back({ a.name, a.value });
-    return out;
-}
-
 } // namespace
 
-Core::Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, SecureBuffer reply,
-           SecureBuffer out)
+Core::Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, std::string managerPath,
+           SecureBuffer reply, SecureBuffer out)
     : m_dir(std::move(dir)),
+      m_managerPath(std::move(managerPath)),
       m_lock(std::move(lock)),
       m_prompter(std::move(prompter)),
       m_custodies(std::move(custodies)),
@@ -71,7 +49,7 @@ Core::Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodi
 }
 
 Result<std::unique_ptr<Core>> Core::open(const std::string &dir, std::unique_ptr<Prompter> prompter,
-                                         Custodies custodies)
+                                         Custodies custodies, std::string managerPath)
 {
     auto lock = vault::lockVault(dir);
     if (!lock)
@@ -81,7 +59,7 @@ Result<std::unique_ptr<Core>> Core::open(const std::string &dir, std::unique_ptr
     if (!reply || !out)
         return fail(Errc::ArenaFull);
     return std::unique_ptr<Core>(new Core(dir, std::move(*lock), std::move(prompter), std::move(custodies),
-                                          std::move(*reply), std::move(*out)));
+                                          std::move(managerPath), std::move(*reply), std::move(*out)));
 }
 
 Result<ByteView> Core::handleForward(ByteView forward)
@@ -110,6 +88,7 @@ void Core::lock()
     m_vault = {};
     m_grants.clear();
     m_sshGrants.clear();
+    m_managerGrant.reset();
     if (m_cardEvents && m_custodies.card)
         m_custodies.card->unwatch();
     m_cardEvents.reset();
@@ -259,8 +238,16 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
     }
     if (const auto *e = std::get_if<proto::EnrolRequest>(&request))
         return enrol(peer, h, *e);
+    const auto op = static_cast<proto::Op>(h.type);
+    const bool managerOp = op >= proto::Op::ManagerList && op <= proto::Op::ManagerChange;
+    if (managerOp && !isManager(peer)) // before the unlock: nobody else makes the user unlock for nothing
+        return fail(Errc::Policy);
     if (auto unlocked = unlock(); !unlocked)
         return std::unexpected(unlocked.error());
+    if (managerOp) {
+        if (auto granted = managerGrant(peer); !granted)
+            return std::unexpected(granted.error());
+    }
     return std::visit(Overload{
                               [&](const proto::StoreRequest &r) { return store(peer, h, r); },
                               [&](const proto::SearchRequest &r) { return search(peer, h, r); },
@@ -271,6 +258,10 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
                               [&](const proto::ItemRequest &r) { return item(peer, h, r); },
                               [&](const proto::UpdateRequest &r) { return update(peer, h, r); },
                               [&](const proto::SsoRequest &r) { return sso(peer, h, r); },
+                              [&](const proto::ManagerListRequest &r) { return managerList(peer, h, r); },
+                              [&](const proto::ManagerGetRequest &r) { return managerGet(peer, h, r); },
+                              [&](const proto::ManagerPutRequest &r) { return managerPut(peer, h, r); },
+                              [&](const proto::ManagerChangeRequest &r) { return managerChange(peer, h, r); },
                               [&](const proto::UnlockRequest &) {
                                   return proto::encodeReply(m_reply.span(), proto::Op::Unlock, h.id,
                                                             proto::EmptyReply{});
@@ -414,18 +405,29 @@ Result<ByteView> Core::sso(const proto::Peer &peer, const proto::Header &h, cons
 
 Result<ByteView> Core::status(const proto::Header &h)
 {
+    // A card's slot and label are plaintext in the file, as every recipient's type is (vault-format.md).
+    const auto custody = [](const vault::Recipient &r) {
+        proto::CustodyInfo c{ r.type, 0, {} };
+        if (const auto piv = vault::parsePiv(r)) {
+            c.slot = piv->slot;
+            c.label = text(piv->label);
+        }
+        return c;
+    };
     proto::StatusReply s;
     s.locked = locked();
     if (!locked()) {
         for (const vault::Recipient &r : m_vault.recipients)
-            s.custodies.push_back(r.type);
+            s.custodies.push_back(custody(r));
         s.sso = m_vault.sso;
-    } else if (auto file = vault::readVaultFile(m_dir)) {
-        if (auto outer = vault::readOuter(*file)) {
-            for (const vault::Recipient &r : outer->recipients)
-                s.custodies.push_back(r.type);
-            s.sso = (outer->header.flags & vault::kFlagSso) != 0;
-        }
+        return proto::encodeReply(m_reply.span(), proto::Op::Status, h.id, s);
+    }
+    auto file = vault::readVaultFile(m_dir);
+    auto outer = file ? vault::readOuter(*file) : Result<vault::Outer>(fail(Errc::NotFound));
+    if (outer) {
+        for (const vault::Recipient &r : outer->recipients)
+            s.custodies.push_back(custody(r));
+        s.sso = (outer->header.flags & vault::kFlagSso) != 0;
     }
     return proto::encodeReply(m_reply.span(), proto::Op::Status, h.id, s);
 }
@@ -433,6 +435,8 @@ Result<ByteView> Core::status(const proto::Header &h)
 Result<ByteView> Core::store(const proto::Peer &peer, const proto::Header &h, const proto::StoreRequest &r)
 {
     if (!uniqueNames(r.attributes))
+        return fail(Errc::Malformed);
+    if (proto::metadataSize(r.collection, r.label, r.attributes, r.contentType) > proto::kMaxMetadata)
         return fail(Errc::Malformed);
     vault::Entry e;
     e.owner.assign(peer.owner.begin(), peer.owner.end());
@@ -509,6 +513,8 @@ Result<ByteView> Core::update(const proto::Peer &peer, const proto::Header &h, c
     }
     if (r.mask & proto::kUpdateValue)
         e.contentType = r.contentType;
+    if (!metadataFits(e))
+        return fail(Errc::Malformed);
     e.modified = static_cast<uint64_t>(std::time(nullptr));
     if (auto committed = commit(std::move(next)); !committed)
         return std::unexpected(committed.error());

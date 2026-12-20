@@ -5,9 +5,9 @@ namespace bsecret::proto {
 
 namespace {
 
-constexpr uint16_t kTypes[] = { kUnlockPrompt,    kConsentPrompt,    kStateNote, kConfirmEnrolPrompt,
-                                kNewSecretPrompt, kShowSecretPrompt, kAskPrompt, kSshSignPrompt,
-                                kLaunchQuery,     kConfirmSsoPrompt };
+constexpr uint16_t kTypes[] = { kUnlockPrompt,    kConsentPrompt,    kStateNote,          kConfirmEnrolPrompt,
+                                kNewSecretPrompt, kShowSecretPrompt, kAskPrompt,          kSshSignPrompt,
+                                kLaunchQuery,     kConfirmSsoPrompt, kManagerAccessPrompt };
 static_assert(std::size(kTypes) == std::variant_size_v<Prompt>);
 
 constexpr size_t kMaxItems = 16;
@@ -16,7 +16,7 @@ bool answerable(uint16_t type)
 {
     return type == kUnlockPrompt || type == kConsentPrompt || type == kConfirmEnrolPrompt || type == kNewSecretPrompt
             || type == kShowSecretPrompt || type == kAskPrompt || type == kSshSignPrompt || type == kLaunchQuery
-            || type == kConfirmSsoPrompt;
+            || type == kConfirmSsoPrompt || type == kManagerAccessPrompt;
 }
 
 // The Answer alternative a prompt type is answered with.
@@ -65,6 +65,10 @@ void body(SpanWriter &out, const LaunchQuery &q)
     out.u64(q.inode);
 }
 void body(SpanWriter &out, const ConfirmSsoPrompt &p)
+{
+    wire::str16(out, p.exe);
+}
+void body(SpanWriter &out, const ManagerAccessPrompt &p)
 {
     wire::str16(out, p.exe);
 }
@@ -154,6 +158,8 @@ Result<Prompt> readPrompt(uint16_t type, Reader &in)
         return LaunchQuery{ in.u64() };
     case kConfirmSsoPrompt:
         return ConfirmSsoPrompt{ wire::str16(in) };
+    case kManagerAccessPrompt:
+        return ManagerAccessPrompt{ wire::str16(in) };
     case kStateNote: {
         const uint8_t locked = in.u8();
         if (locked > 1)

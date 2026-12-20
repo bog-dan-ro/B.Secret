@@ -185,8 +185,13 @@ int run(const std::string_view command, const Args &a)
             return *e;
         const auto &s = std::get<StatusReply>(r->body);
         std::printf("%s\ncustodies:", s.locked ? "locked" : "unlocked");
-        for (uint16_t type : s.custodies)
-            std::printf(" %.*s", static_cast<int>(custodyName(type).size()), custodyName(type).data());
+        // As enrol takes them: a card as card:SLOT[:LABEL], the slot in hex.
+        for (const CustodyInfo &c : s.custodies) {
+            std::printf(" %.*s", static_cast<int>(custodyName(c.type).size()), custodyName(c.type).data());
+            if (c.type == kCustodyPiv)
+                std::printf(":%02x%s%.*s", c.slot, c.label.empty() ? "" : ":", static_cast<int>(c.label.size()),
+                            c.label.data());
+        }
         std::puts(s.custodies.empty() ? " none (no vault yet: bsecret enrol)" : "");
         if (!s.custodies.empty())
             std::printf("single sign-on: %s\n", s.sso ? "on" : "off");

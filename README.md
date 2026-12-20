@@ -8,14 +8,16 @@ QtKeychain programs) on B.QS's session bus ([docs/secret-service.md](docs/secret
 agent protocol, signing with the card's PIV AUTH key after a prompt that names the program and the host
 ([docs/ssh-agent.md](docs/ssh-agent.md)). With single sign-on on, a program B.QS started from the
 applications menu gets the secrets the user allowed it "always" without a prompt, if nothing tampers with it
-([docs/sso.md](docs/sso.md)). The core
+([docs/sso.md](docs/sso.md)). `bsecret-manager` ("B.Secret" in the applications menu) shows every program's entries
+and edits them, once B.QS has asked the user ([docs/manager.md](docs/manager.md)). The core
 confines itself (namespaces, Landlock, MDWE, seccomp on x86_64), both programs write an audit log to the
 user's journal ([docs/hardening.md](docs/hardening.md)).
 
 ## Build
 
 Needs CMake >= 3.31, a C++23 compiler, `doctest-dev`, `libsodium-dev`, `libssl-dev`,
-`libpcsclite-dev` and `libsystemd-dev` (>= 253, for the broker). SafeCpp is taken from an installed
+`libpcsclite-dev` and `libsystemd-dev` (>= 253, for the broker); the manager needs `qt6-base-dev` (Qt >= 6.8;
+`-DBSECRET_WITH_MANAGER=OFF` leaves it out). SafeCpp is taken from an installed
 package, else fetched (tag `v1.0`). The TPM custody needs `libtss2-dev`: `-DBSECRET_WITH_TPM=AUTO`
 (default) builds it when found, `ON` requires it, `OFF` leaves it out (the Sun Blade has no TPM and
 builds without it).
@@ -68,7 +70,9 @@ Taking out the card that opened the vault locks it again (a vault opened otherwi
 `bsecret lock`).
 
 Every entry belongs to the program that stored it (its executable's path); another program cannot
-find, read or use it. `bsecret --help` lists every command.
+find, read or use it. `bsecret --help` lists every command. **B.Secret** in the applications menu
+(`bsecret-manager`) lists, shows, creates, edits and deletes every program's entries; B.QS asks you once, after the
+unlock, before it may ([docs/manager.md](docs/manager.md)).
 
 ## Layout
 
@@ -84,6 +88,7 @@ find, read or use it. `bsecret --help` lists every command.
 | `src/custody/tpm` | TPM 2.0 custody: a KEK sealed under a PIN, through ESYS (built with `BSECRET_WITH_TPM`) | vault, tpm2-tss |
 | `src/core` | `bsecret-core` (started by B.QS, prompt channel on fd 3; spawns `bsecretd`, then confines itself: [docs/hardening.md](docs/hardening.md)) and its request handling: peer re-check, the native operations on the vault, unlock through the custodies and consent, both prompted through B.QS (fd 3) | everything above except Qt and D-Bus |
 | `src/broker` | `bsecretd`: the native socket (`$XDG_RUNTIME_DIR/bsecret/socket`), peer identity at connect, every request decoded and forwarded to the core (sd-event); the Secret Service shim on B.QS's bus (sd-bus); the SSH agent socket (`…/bsecret/ssh-agent`, when B.QS turns it on) | base, proto, identity, libsystemd; **no crypto** (tested) |
+| `src/manager` | `bsecret-manager`, Qt Widgets: every program's entries by group and program, values on request, create / edit / move / delete; the native socket without blocking the window ([docs/manager.md](docs/manager.md)) | base, proto, Qt Widgets; **no crypto, card, TPM or systemd library** (tested) |
 | `src/cli` | `bsecret`, the command-line client; `bsecret-askpass` and `pinentry-bsecret`, which put other programs' questions on B.Secret's prompt path ([docs/askpass-pinentry.md](docs/askpass-pinentry.md)) | base, proto; **no crypto** (tested) |
 | `data/dbus` | the config of the session bus B.QS starts: `org.freedesktop.secrets` kept for B.Secret, no monitoring | — |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs), every protocol decoder, the card's answers (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto\|piv]`) | host only |

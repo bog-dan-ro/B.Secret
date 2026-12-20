@@ -122,9 +122,16 @@ TEST_CASE("Native replies round trip, success and every error")
         CHECK_FALSE(decoded->status);
         return decoded->body;
     };
-    const auto st = std::get<StatusReply>(reply(Op::Status, StatusReply{ false, { 1, 3, 5 } }));
+    const auto st = std::get<StatusReply>(
+            reply(Op::Status, StatusReply{ false, { { 2, 0x83, "work card" }, { 3, 0, {} }, { 5, 0, {} } } }));
     CHECK_FALSE(st.locked);
-    CHECK(st.custodies == std::vector<uint16_t>{ 1, 3, 5 });
+    REQUIRE(st.custodies.size() == 3);
+    CHECK(st.custodies[0].type == 2);
+    CHECK(st.custodies[0].slot == 0x83);
+    CHECK(st.custodies[0].label == "work card");
+    CHECK(st.custodies[1].type == 3);
+    CHECK(st.custodies[2].type == 5);
+    CHECK(st.custodies[2].label.empty());
     CHECK(std::get<StoreReply>(reply(Op::Store, StoreReply{ someId() })).id == someId());
     ItemInfo item{ someId(), "login", "ssh key", { { "service", "ssh" } }, "text/plain", 10, 20 };
     const auto sr = std::get<SearchReply>(reply(Op::Search, SearchReply{ { item, item } }));
@@ -250,7 +257,7 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     longer.push_back(0);
     CHECK_FALSE(decodeRequest(longer));
     Bytes unknown = label;
-    unknown[0] = 17;
+    unknown[0] = static_cast<uint8_t>(Op::ManagerChange) + 1; // the first type no op has
     CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
 
     // Replies: Item answers with one item, Update and Unlock with nothing.
@@ -720,8 +727,8 @@ TEST_CASE("Single sign-on: Sso op, Status flag, the peer's inode and check, Laun
     checkTruncations(encoded(encodeRequest(buffer(), 1, SsoRequest{ true })), decodeRequest);
     CHECK(encoded(encodeReply(buffer(), Op::Sso, 1, EmptyReply{})) == hex("1080 0000 01000000 00 00000000"));
     CHECK_FALSE(encodeReply(buffer(), Op::Sso, 1, StatusReply{}));
-    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ false, { 4 }, true }));
-    CHECK(status == hex("0180 0000 01000000 00 00000000 00 01 0400 01"));
+    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ false, { { 4, 0, {} } }, true }));
+    CHECK(status == hex("0180 0000 01000000 00 00000000 00 01 0400 00 00 01"));
     auto s = decodeReply(status);
     REQUIRE(s);
     CHECK(std::get<StatusReply>(s->body).sso);
@@ -801,4 +808,136 @@ TEST_CASE("Single sign-on: Sso op, Status flag, the peer's inode and check, Laun
     checkTruncations(confirm, decodePrompt);
     CHECK(decodeAnswer(encoded(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowOnce))));
     CHECK_FALSE(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowAlways));
+}
+
+namespace {
+
+ManagerPutRequest putRequest(const SecretId &id, uint8_t mask, std::string_view owner = {},
+                             std::string_view collection = {}, std::string_view label = {})
+{
+    ManagerPutRequest r;
+    r.id = id;
+    r.mask = mask;
+    r.owner = owner;
+    r.collection = collection;
+    r.label = label;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("Manager ops (handoff 10): bytes, round trips, the put mask, change bounds, the list's items and sizes")
+{
+    // ManagerList: from u32; its reply epoch, total, next, then items with owner and policy.
+    CHECK(encoded(encodeRequest(buffer(), 1, ManagerListRequest{ 0x0102 })) == hex("1100 0000 01000000 02010000"));
+    CHECK(std::get<ManagerListRequest>(roundTrip(ManagerListRequest{ 300 })).from == 300);
+    const ManagerItem item{ "exe:/b", someId(), "g", "L", { { "n", "v" } }, "t", 1, 2, 1 };
+    const Bytes list = encoded(encodeReply(buffer(), Op::ManagerList, 1, ManagerListReply{ 9, 4, 3, { item } }));
+    CHECK(list
+          == hex("1180 0000 01000000 00 00000000 0900000000000000 04000000 03000000 0100"
+                 "06 6578653a2f62 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 01 67 0100 4c 0100 01 6e 0100 76 01 74"
+                 "0100000000000000 0200000000000000 01000000"));
+    CHECK(list.size() == kManagerListOverhead + encodedSize(item));
+    CHECK(encodedSize(item) == 1 + 6 + 16 + metadataSize("g", "L", { { "n", "v" } }, "t") + 8 + 8 + 4);
+    CHECK(metadataSize("g", "L", { { "n", "v" } }, "t") == 2 + 3 + 2 + 5 + 2);
+    auto l = decodeReply(list);
+    REQUIRE(l);
+    const auto &lr = std::get<ManagerListReply>(l->body);
+    CHECK(lr.epoch == 9);
+    CHECK(lr.total == 4);
+    CHECK(lr.next == 3);
+    REQUIRE(lr.items.size() == 1);
+    CHECK(lr.items[0].owner == "exe:/b");
+    CHECK(lr.items[0].policy == 1);
+    CHECK(lr.items[0].attributes[0].value == "v");
+    checkTruncations(list, decodeReply);
+    CHECK_FALSE(encodeReply(buffer(), Op::ManagerList, 1, ManagerListReply{ 0, 2, 3, {} })); // next beyond total
+    CHECK_FALSE(encodeReply(buffer(), Op::ManagerList, 1, ManagerListReply{ 0, 1, 1, { ManagerItem{} } })); // no owner
+    Bytes noOwner = list;
+    noOwner[kHeaderSize + 5 + 16 + 2] = 0; // owner length 0
+    CHECK_FALSE(decodeReply(noOwner));
+
+    // ManagerGet answers as Get, ManagerPut as Store, ManagerChange with a count.
+    CHECK(std::get<ManagerGetRequest>(roundTrip(ManagerGetRequest{ someId() })).id == someId());
+    auto g = decodeReply(keep(encoded(encodeReply(buffer(), Op::ManagerGet, 1, GetReply{ view("pw") }))));
+    REQUIRE(g);
+    CHECK(text(std::get<GetReply>(g->body).value) == "pw");
+    CHECK_FALSE(encodeReply(buffer(), Op::ManagerGet, 1, StoreReply{}));
+    auto c = decodeReply(encoded(encodeReply(buffer(), Op::ManagerChange, 1, ManagerChangeReply{ 7 })));
+    REQUIRE(c);
+    CHECK(std::get<ManagerChangeReply>(c->body).changed == 7);
+
+    // ManagerPut: a new entry (id zero) carries every field; a change at least one, only those named.
+    const ManagerPutRequest create{ {},           kPutAll,       "exe:/usr/bin/git",
+                                    "web",        "token",       { { "host", "x" } },
+                                    "text/plain", view("s3cret") };
+    const Bytes put = encoded(encodeRequest(buffer(), 1, create));
+    CHECK(put
+          == hex("1300 0000 01000000 00000000000000000000000000000000 1f"
+                 "10 6578653a2f7573722f62696e2f676974 03 776562 0500 746f6b656e 0100 04 686f7374 0100 78"
+                 "0a 746578742f706c61696e 06000000 733363726574"));
+    const auto p = std::get<ManagerPutRequest>(roundTrip(create));
+    CHECK(p.owner == "exe:/usr/bin/git");
+    CHECK(text(p.value) == "s3cret");
+    checkTruncations(put, decodeRequest);
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest({}, kPutLabel))); // new needs every field
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), 0))); // a change needs one
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), 0x20))); // unknown bit
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), kPutOwner, ""))); // empty owner
+    const std::string longOwner = "exe:/" + std::string(kMaxOwner, 'a');
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), kPutOwner, longOwner)));
+    const auto relabel = std::get<ManagerPutRequest>(roundTrip(putRequest(someId(), kPutLabel, {}, {}, "new")));
+    CHECK(relabel.mask == kPutLabel);
+    CHECK(relabel.label == "new");
+    CHECK(encoded(encodeRequest(buffer(), 1, putRequest(someId(), kPutCollection, {}, "g")))
+          == hex("1300 0000 01000000 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 02 01 67"));
+    Bytes badMask = encoded(encodeRequest(buffer(), 1, putRequest(someId(), kPutCollection, {}, "g")));
+    badMask[kHeaderSize + 16] = 0;
+    CHECK_FALSE(decodeRequest(badMask));
+    Bytes newPartial = encoded(encodeRequest(buffer(), 1, putRequest(someId(), kPutCollection, {}, "g")));
+    std::fill_n(newPartial.begin() + kHeaderSize, 16, 0); // zero id with a partial mask
+    CHECK_FALSE(decodeRequest(newPartial));
+
+    // ManagerChange: action, the collection only for SetCollection, 1..1024 ids.
+    CHECK(encoded(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Unmark, {}, { someId() } }))
+          == hex("1400 0000 01000000 02 0100 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+    const Bytes move = encoded(
+            encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::SetCollection, "w", { someId() } }));
+    CHECK(move == hex("1400 0000 01000000 03 01 77 0100 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+    const auto mv = std::get<ManagerChangeRequest>(
+            roundTrip(ManagerChangeRequest{ ManagerAction::SetCollection, "work", { someId(), SecretId{} } }));
+    CHECK(mv.collection == "work");
+    CHECK(mv.ids.size() == 2);
+    checkTruncations(move, decodeRequest);
+    CHECK_FALSE(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, {} }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, ManagerChangeRequest{ static_cast<ManagerAction>(4), {}, { someId() } }));
+    CHECK(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, std::vector<SecretId>(1024) }));
+    CHECK_FALSE(
+            encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, std::vector<SecretId>(1025) }));
+    Bytes zeroCount =
+            encoded(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, { someId() } }));
+    zeroCount[kHeaderSize + 1] = 0;
+    CHECK_FALSE(decodeRequest(zeroCount));
+    Bytes action0 = zeroCount;
+    action0[kHeaderSize] = 0;
+    CHECK_FALSE(decodeRequest(action0));
+}
+
+TEST_CASE("The ManagerAccess prompt and its answer (a Consent)")
+{
+    const Bytes p = encoded(encodePrompt(buffer(), 3, ManagerAccessPrompt{ "/usr/bin/bsecret-manager" }));
+    Bytes expected = hex("0a02 0000 03000000 1800");
+    const std::string_view exe = "/usr/bin/bsecret-manager";
+    expected.insert(expected.end(), exe.begin(), exe.end());
+    CHECK(p == expected);
+    auto d = decodePrompt(p);
+    REQUIRE(d);
+    CHECK(std::get<ManagerAccessPrompt>(d->prompt).exe == "/usr/bin/bsecret-manager");
+    checkTruncations(p, decodePrompt);
+    CHECK_FALSE(takesSecret(kManagerAccessPrompt));
+    auto a = decodeAnswer(encoded(encodeAnswer(buffer(), kManagerAccessPrompt, 3, Consent::AllowOnce)));
+    REQUIRE(a);
+    CHECK(std::get<Consent>(a->answer) == Consent::AllowOnce);
+    CHECK_FALSE(encodeAnswer(buffer(), kManagerAccessPrompt, 3, Consent::AllowAlways)); // never offered here
+    CHECK_FALSE(encodeAnswer(buffer(), kManagerAccessPrompt, 3, UnlockAnswer{}));
 }

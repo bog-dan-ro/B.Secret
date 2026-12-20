@@ -23,6 +23,11 @@ constexpr uint16_t kCustodyRecovery = 5;
 std::string_view custodyName(uint16_t type);
 constexpr size_t kMaxEnrol = 16;
 constexpr size_t kMaxCustodyLabel = 64;
+// An entry's metadata as the wire encodes it (collection str8, label str16, attributes, content type str8): at most
+// this, so that every entry fits a ManagerList reply with its owner (handoff 10). Checked by the core.
+constexpr size_t kMaxMetadata = 60 * 1024;
+constexpr size_t kMaxOwner = 255; // an owner id, as the vault stores it
+constexpr size_t kMaxManagerIds = 1024; // the entries one ManagerChange acts on
 
 enum class Op : uint16_t {
     Status = 1,
@@ -44,6 +49,12 @@ enum class Op : uint16_t {
     SshSign = 15,
     // Single sign-on on or off (handoff 05, SSO4): on asks B.QS to confirm, off does not.
     Sso = 16,
+    // The manager's (handoff 10, docs/manager.md): every owner's entries. The core runs them only for the installed
+    // bsecret-manager, clean, that B.QS started from its entry, after B.QS's ManagerAccess prompt (until lock).
+    ManagerList = 17,
+    ManagerGet = 18,
+    ManagerPut = 19,
+    ManagerChange = 20,
 };
 constexpr size_t kMaxSshBlob = 2048; // a key, host key or signature blob
 constexpr size_t kMaxSshData = 8192; // what ssh asks to sign
@@ -160,9 +171,53 @@ struct SsoRequest
 {
     bool on = false;
 };
+// The entries from position from in the vault's index, as many as fit one reply.
+struct ManagerListRequest
+{
+    uint32_t from = 0;
+};
+// The value of any owner's entry.
+struct ManagerGetRequest
+{
+    SecretId id{};
+};
+// Creates an entry for any owner (id all zero: mask must be kPutAll), or changes one in place (at least one bit; the
+// id stays). A new owner re-encrypts the entry for that owner. Only the fields the mask names are on the wire, in
+// this order.
+constexpr uint8_t kPutOwner = 1;
+constexpr uint8_t kPutCollection = 2;
+constexpr uint8_t kPutLabel = 4;
+constexpr uint8_t kPutAttributes = 8;
+constexpr uint8_t kPutValue = 16; // the value and its content type
+constexpr uint8_t kPutAll = kPutOwner | kPutCollection | kPutLabel | kPutAttributes | kPutValue;
+struct ManagerPutRequest
+{
+    SecretId id{};
+    uint8_t mask = 0;
+    std::string_view owner; // u8 length, 1..kMaxOwner: "exe:" and an absolute path
+    std::string_view collection;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    ByteView value; // <= kMaxValue
+};
+enum class ManagerAction : uint8_t {
+    Delete = 1,
+    Unmark = 2, // clear "always for this program" (single sign-on's mark)
+    SetCollection = 3, // move to collection (the request's)
+};
+constexpr uint8_t kLastManagerAction = static_cast<uint8_t>(ManagerAction::SetCollection);
+// One action on 1..kMaxManagerIds entries of any owners, all or none.
+struct ManagerChangeRequest
+{
+    ManagerAction action = ManagerAction::Delete;
+    std::string_view collection; // u8 length; only on the wire for SetCollection
+    std::vector<SecretId> ids; // u16 count
+};
 using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
                              DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest,
-                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest>;
+                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest, ManagerListRequest,
+                             ManagerGetRequest, ManagerPutRequest, ManagerChangeRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -173,11 +228,22 @@ struct DecodedRequest
 };
 Result<DecodedRequest> decodeRequest(ByteView message);
 
-// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock and Sso have none).
+// An entry's metadata as the wire encodes it (kMaxMetadata).
+size_t metadataSize(std::string_view collection, std::string_view label, const Attributes &attributes,
+                    std::string_view contentType);
+
+// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock and Sso have none; ManagerGet answers as Get,
+// ManagerPut as Store).
+struct CustodyInfo
+{
+    uint16_t type = 0; // the recipient type
+    uint8_t slot = 0; // a card's slot; 0 for the others
+    std::string_view label; // u8 length: a card's label; empty for the others
+};
 struct StatusReply
 {
     bool locked = true;
-    std::vector<uint16_t> custodies; // recipient types the vault can be opened with
+    std::vector<CustodyInfo> custodies; // u8 count: what the vault can be opened with, in the order the core tries
     bool sso = false; // single sign-on is on (while locked: as the vault's header says, not yet authenticated)
 };
 struct StoreReply
@@ -235,8 +301,35 @@ struct SshSignReply
 {
     ByteView signature; // u16 length <= kMaxSshBlob: the SSH signature blob
 };
-using ReplyBody = std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply,
-                               ItemReply, AskReply, SshIdentitiesReply, SshSignReply>;
+struct ManagerItem
+{
+    std::string_view owner; // u8 length, 1..kMaxOwner
+    SecretId id{};
+    std::string_view collection;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    uint64_t created = 0;
+    uint64_t modified = 0;
+    uint32_t policy = 0; // the vault's policy bits: bit 0 = "always for this program"
+};
+// Its size in a ManagerListReply: the core fills a reply up to kMaxMessage.
+size_t encodedSize(const ManagerItem &item);
+constexpr size_t kManagerListOverhead = kHeaderSize + 5 + 8 + 4 + 4 + 2; // header, status, epoch, total, next, count
+struct ManagerListReply
+{
+    uint64_t epoch = 0; // the vault's: a listing whose epoch moves between replies starts again
+    uint32_t total = 0; // entries in the vault
+    uint32_t next = 0; // the position after the last item; total at the end
+    std::vector<ManagerItem> items; // u16 count
+};
+struct ManagerChangeReply
+{
+    uint16_t changed = 0;
+};
+using ReplyBody =
+        std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply, ItemReply,
+                     AskReply, SshIdentitiesReply, SshSignReply, ManagerListReply, ManagerChangeReply>;
 
 // An error reply: header || status, nothing else.
 Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);

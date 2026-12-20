@@ -23,6 +23,9 @@ constexpr uint16_t kSshSignPrompt = 0x0207;
 // Single sign-on (handoff 05, A3): a question B.QS answers without drawing anything, and a prompt.
 constexpr uint16_t kLaunchQuery = 0x0208;
 constexpr uint16_t kConfirmSsoPrompt = 0x0209;
+// The manager (handoff 10, docs/manager.md): may the B.Secret manager see and change every program's entries until
+// the vault locks?
+constexpr uint16_t kManagerAccessPrompt = 0x020A;
 constexpr size_t kMaxProgram = 4096; // a launch record's program path
 constexpr size_t kMaxPin = 64;
 constexpr int16_t kTriesUnknown = -1;
@@ -110,8 +113,15 @@ struct ConfirmSsoPrompt
 {
     std::string_view exe; // u16 length: who asks
 };
-using Prompt = std::variant<UnlockPrompt, ConsentPrompt, StateNote, ConfirmEnrolPrompt, NewSecretPrompt,
-                            ShowSecretPrompt, AskPrompt, SshSignPrompt, LaunchQuery, ConfirmSsoPrompt>;
+// The manager's first privileged request after an unlock: B.Secret's own prompt, answered with a Consent (anything
+// but Deny = yes, for this manager process until the vault locks).
+struct ManagerAccessPrompt
+{
+    std::string_view exe; // u16 length: the manager
+};
+using Prompt =
+        std::variant<UnlockPrompt, ConsentPrompt, StateNote, ConfirmEnrolPrompt, NewSecretPrompt, ShowSecretPrompt,
+                     AskPrompt, SshSignPrompt, LaunchQuery, ConfirmSsoPrompt, ManagerAccessPrompt>;
 
 uint16_t typeOf(const Prompt &prompt);
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt);
@@ -124,7 +134,7 @@ Result<DecodedPrompt> decodePrompt(ByteView message);
 
 // B.QS's answers: the reply header and status, then the answer. Unlock, NewSecret and Ask take an
 // UnlockAnswer (Ask: also for a confirmation, yes = not cancelled, with no bytes); Consent, ConfirmEnrol,
-// ShowSecret and ConfirmSso a Consent (anything but Deny = yes); SshSign an SshAnswer; Launch a LaunchAnswer.
+// ShowSecret, ConfirmSso and ManagerAccess a Consent (anything but Deny = yes); SshSign an SshAnswer; Launch a LaunchAnswer.
 struct UnlockAnswer
 {
     bool cancelled = true;

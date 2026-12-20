@@ -113,8 +113,8 @@ With the SSH agent on ([ssh-agent.md](ssh-agent.md)) the broker also reads, for 
 `/proc/<pid>/cmdline` (checked against the pidfd like the exe) and the user's and the system's known_hosts
 files. It still holds no key and verifies nothing: the core checks the session-bind and the names.
 
-At each release request (`Get`, `GetSecret(s)`) the broker makes the single sign-on check
-([sso.md](sso.md)): the client's `/proc/<pid>/status` (`TracerPid`) and `maps`, checked against the pidfd like
+At each release request (`Get`, `GetSecret(s)`) and each manager operation ([manager.md](manager.md)) the broker
+makes the single sign-on check ([sso.md](sso.md)): the client's `/proc/<pid>/status` (`TracerPid`) and `maps`, checked against the pidfd like
 the exe, `stat` and `faccessat` of every file the client has mapped executable and of each directory above
 it, and `/proc/sys/kernel/yama/ptrace_scope`. 6–15 ms per request on the blade for a desktop program.
 
@@ -141,12 +141,14 @@ as `\xHH`, so an executable's path cannot forge a field or a line:
 |---|---|
 | `start` | `applied`, `missing` (what confinement did; the broker's `nnp,mdwe`), or `result`, `detail` when it failed |
 | `unlock` | `custody` (card, tpm, passphrase, recovery), `result` (`ok`, `cancelled`, `pin-refused` with the tries left as `detail`, `pin-blocked`, other errors) — one line per attempt |
-| `store`, `get`, `delete`, `hmac`, `derive`, `update` | `exe` (the owner), `id`, `decision` for `get` (`once`, `until-lock`, `granted` by an earlier "until lock", `denied`; single sign-on: `always` when the user chose it, `sso` for a silent release), `sso` on a `get` of a marked entry that single sign-on did not release while on (`mapping`, `traced`, `yama`, `unreadable`, `not-checked`, `launch`: [sso.md](sso.md)), `result` (`ok`, `not-found`, …) |
+| `store`, `get`, `delete`, `hmac`, `derive`, `update`, `unmark` | `exe` (the owner), `id`, `decision` for `get` (`once`, `until-lock`, `granted` by an earlier "until lock", `denied`; single sign-on: `always` when the user chose it, `sso` for a silent release; `manager` for a value released to the manager), `by=manager` when the manager made the change ([manager.md](manager.md); `unmark` only from it), `sso` on a `get` of a marked entry that single sign-on did not release while on (`mapping`, `traced`, `yama`, `unreadable`, `not-checked`, `launch`: [sso.md](sso.md)), `result` (`ok`, `not-found`, …) |
 | `sso` | `exe`, `state` (`on`, `off`), `result` |
+| `manager` | `exe` (the manager), `decision` (`granted`, `denied`): B.QS's ManagerAccess prompt |
+| `manager-list` | `exe`, `entries`: the manager starts listing every program's entries |
 | `enrol` | `exe`, `custodies`, `result` |
 | `ssh-sign` | `exe` (the program that connected to the agent socket), `starter`, `user`, `host` (the confirmed name, else the host key's fingerprint), `decision` (as `get`), `result` |
 | `lock` | `exe` (`-` when the core locks by itself), `reason` (`request`; `card-removed`, `card-unknown` when the card that opened the vault left its reader or could not be checked), `result` |
-| `refused` | `reason`: `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner`; on the agent socket also `agent-forwarding`, `session-bind` (a second one), with `socket=ssh-agent` for the identity reasons |
+| `refused` | `reason`: `manager` (a manager operation from anyone but the installed manager, clean, started by B.QS; with `exe` and `sso`), `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner`; on the agent socket also `agent-forwarding`, `session-bind` (a second one), with `socket=ssh-agent` for the identity reasons |
 | `bus-name-taken` | `name`, `owner` (the program that holds `org.freedesktop.secrets`) |
 
 Never logged: values, PINs, passphrases, recovery keys, labels, attributes, collection names, message

@@ -22,9 +22,10 @@ namespace bsecret::core {
 class Core
 {
 public:
-    // dir: the vault directory ($XDG_DATA_HOME/bsecret), created 0700 if missing.
+    // dir: the vault directory ($XDG_DATA_HOME/bsecret), created 0700 if missing. managerPath: the installed
+    // bsecret-manager, the only executable the manager operations answer (docs/manager.md); empty: none does.
     static Result<std::unique_ptr<Core>> open(const std::string &dir, std::unique_ptr<Prompter> prompter,
-                                              Custodies custodies);
+                                              Custodies custodies, std::string managerPath = {});
 
     // One Forward from the broker -> the Back to send it (a view into the core's own buffer, valid
     // until the next call or wipeOutput()). Fails only if the Forward itself is malformed: a broker
@@ -45,8 +46,8 @@ public:
     void checkCard();
 
 private:
-    Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, SecureBuffer reply,
-         SecureBuffer out);
+    Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, std::string managerPath,
+         SecureBuffer reply, SecureBuffer out);
 
     Result<ByteView> handle(const proto::Peer &peer, ByteView message);
     Result<ByteView> run(const proto::Peer &peer, const proto::Header &header, const proto::Request &request);
@@ -71,6 +72,15 @@ private:
     Result<ByteView> ask(const proto::Peer &peer, const proto::Header &h, const proto::AskRequest &r);
     Result<ByteView> update(const proto::Peer &peer, const proto::Header &h, const proto::UpdateRequest &r);
     Result<ByteView> sso(const proto::Peer &peer, const proto::Header &h, const proto::SsoRequest &r);
+    // The manager's operations (Manager.cpp, docs/manager.md): every owner's entries. isManager is the gate,
+    // checked before an unlock; managerGrant asks B.QS once per manager process until the vault locks.
+    bool isManager(const proto::Peer &peer);
+    Result<void> managerGrant(const proto::Peer &peer);
+    Result<ByteView> managerList(const proto::Peer &peer, const proto::Header &h, const proto::ManagerListRequest &r);
+    Result<ByteView> managerGet(const proto::Peer &peer, const proto::Header &h, const proto::ManagerGetRequest &r);
+    Result<ByteView> managerPut(const proto::Peer &peer, const proto::Header &h, const proto::ManagerPutRequest &r);
+    Result<ByteView> managerChange(const proto::Peer &peer, const proto::Header &h,
+                                   const proto::ManagerChangeRequest &r);
     // B.Secret's SSH agent (Ssh.cpp): the card's key, a signature after consent. Need no vault.
     Result<ByteView> sshIdentities(const proto::Header &h);
     Result<ByteView> sshSign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r);
@@ -78,6 +88,7 @@ private:
                           std::string &target);
 
     std::string m_dir;
+    std::string m_managerPath;
     Fd m_lock;
     std::unique_ptr<Prompter> m_prompter;
     Custodies m_custodies;
@@ -86,6 +97,7 @@ private:
     SecureBuffer m_master; // empty while locked
     vault::Vault m_vault; // the decrypted index (metadata only) while unlocked
     std::set<std::pair<Bytes, proto::SecretId>> m_grants; // consent "until lock"
+    std::optional<uint64_t> m_managerGrant; // the pidfd inode of the manager B.QS let in, until lock
     // The card PIN while the vault is unlocked (from a card unlock, or typed for a signature then), else
     // empty; and the SSH "until lock" grants, per program (owner) and host key.
     SecureBuffer m_cardPin;

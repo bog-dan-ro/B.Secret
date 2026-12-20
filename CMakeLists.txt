@@ -16,6 +16,7 @@ endif()
 
 option(BSECRET_BUILD_TESTS "Build the unit tests" ON)
 option(BSECRET_FUZZ "Build the libFuzzer targets (clang, host only)" OFF)
+option(BSECRET_WITH_MANAGER "Build bsecret-manager, the Qt Widgets manager (handoff 10)" ON)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(BSecretSanitizers)

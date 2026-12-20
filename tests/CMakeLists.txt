@@ -21,7 +21,7 @@ add_dependencies(bsecret-test-identity bsecret-peer-helper)
 bsecret_test(bsecret-test-proto ProtoTests.cpp)
 target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 
-bsecret_test(bsecret-test-core CardWatchTests.cpp CoreTests.cpp SshCoreTests.cpp SsoCoreTests.cpp)
+bsecret_test(bsecret-test-core CardWatchTests.cpp CoreTests.cpp ManagerCoreTests.cpp SshCoreTests.cpp SsoCoreTests.cpp)
 target_link_libraries(bsecret-test-core PRIVATE bsecret_core PkgConfig::sodium OpenSSL::Crypto)
 
 # The core's confinement, one case per restriction, in forked children; and the broker's flags.
@@ -107,10 +107,10 @@ if(BSECRET_HAVE_TPM)
     target_link_libraries(bsecret-tpm-live PRIVATE bsecret_tpm)
 endif()
 
-# What the two programs may link (layout §2): the broker no crypto, card or TPM library; the core no
-# libsystemd and no Qt.
+# What the programs may link (layout §2): the broker no crypto, card or TPM library; the core no libsystemd; none of
+# them Qt, which only the manager links — and it nothing that holds or handles a key.
 add_test(NAME bsecretd-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecretd>
-         libsodium libcrypto libssl libpcsclite libtss2)
+         libsodium libcrypto libssl libpcsclite libtss2 libQt)
 add_test(NAME bsecret-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret>
          libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
 add_test(NAME bsecret-askpass-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-askpass>
@@ -119,3 +119,13 @@ add_test(NAME pinentry-bsecret-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-
          libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
 add_test(NAME bsecret-core-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-core>
          libsystemd libQt)
+if(BSECRET_WITH_MANAGER)
+    # The manager's window against a fake broker, offscreen; renders for review land in this build directory.
+    add_executable(bsecret-test-manager ManagerTests.cpp)
+    target_link_libraries(bsecret-test-manager PRIVATE bsecret_manager_ui doctest::doctest)
+    target_compile_definitions(bsecret-test-manager PRIVATE BSECRET_TEST_RENDERS="${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME bsecret-test-manager COMMAND bsecret-test-manager)
+    set_tests_properties(bsecret-test-manager PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_test(NAME bsecret-manager-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-manager>
+             libsodium libcrypto libssl libpcsclite libtss2 libsystemd)
+endif()

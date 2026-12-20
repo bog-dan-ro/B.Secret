@@ -195,7 +195,8 @@ int main()
 #ifdef BSECRET_HAVE_TPM
     custodies.tpm = std::string(); // the TSS default TCTI; used only for a TPM recipient
 #endif
-    auto core = core::Core::open(dir, std::move(*prompter), custodies);
+    // The manager operations answer only this executable (docs/manager.md); none when built without the manager.
+    auto core = core::Core::open(dir, std::move(*prompter), custodies, BSECRET_MANAGER_PATH);
     if (!core)
         return fatal(core.error().code == Errc::Busy ? "another bsecret-core holds the vault" : "vault directory",
                      core.error());

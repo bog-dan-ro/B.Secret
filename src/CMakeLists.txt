@@ -63,6 +63,8 @@ add_library(bsecret_core STATIC
     core/Confine.cpp core/Confine.hpp
     core/Core.cpp core/Core.hpp
     core/Enrol.cpp core/Enrol.hpp
+    core/Entries.hpp
+    core/Manager.cpp
     core/Prompter.cpp core/Prompter.hpp
     core/Ssh.cpp
     core/Unlock.cpp core/Unlock.hpp)
@@ -76,6 +78,14 @@ endif()
 
 add_executable(bsecret-core core/main.cpp)
 target_link_libraries(bsecret-core PRIVATE bsecret_core)
+# The one executable the manager operations answer (docs/manager.md): where bsecret-manager is installed. Empty
+# without the manager. A cache variable, for a tree installed under another prefix than it was configured with.
+if(BSECRET_WITH_MANAGER)
+    set(BSECRET_MANAGER_PATH "${CMAKE_INSTALL_FULL_BINDIR}/bsecret-manager" CACHE STRING "Installed bsecret-manager")
+else()
+    set(BSECRET_MANAGER_PATH "" CACHE STRING "Installed bsecret-manager" FORCE)
+endif()
+target_compile_definitions(bsecret-core PRIVATE BSECRET_MANAGER_PATH="${BSECRET_MANAGER_PATH}")
 if(BSECRET_HAVE_TPM)
     target_compile_definitions(bsecret-core PRIVATE BSECRET_HAVE_TPM)
 endif()
@@ -108,6 +118,23 @@ target_link_libraries(pinentry-bsecret PRIVATE bsecret_client bsecret_pinentry)
 
 set_target_properties(bsecret bsecret-askpass pinentry-bsecret PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 install(TARGETS bsecret bsecret-askpass pinentry-bsecret RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# bsecret-manager (handoff 10, docs/manager.md): Qt Widgets, the codecs, nothing else of B.Secret — no keys, no crypto,
+# card or TPM library. Its window lives in a library for the tests.
+if(BSECRET_WITH_MANAGER)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
+    add_library(bsecret_manager_ui STATIC
+        manager/Connection.cpp manager/Connection.hpp
+        manager/EntryDialog.cpp manager/EntryDialog.hpp
+        manager/EntryModel.cpp manager/EntryModel.hpp
+        manager/MainWindow.cpp manager/MainWindow.hpp)
+    set_target_properties(bsecret_manager_ui PROPERTIES AUTOMOC ON)
+    target_link_libraries(bsecret_manager_ui PUBLIC Qt6::Widgets bsecret_proto)
+    add_executable(bsecret-manager manager/main.cpp)
+    target_link_libraries(bsecret-manager PRIVATE bsecret_manager_ui)
+    set_target_properties(bsecret-manager PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    install(TARGETS bsecret-manager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # BSecret::Prompt, installed for B.QS (decision 6): the prompt channel's codec and the little of base it
 # needs, LGPL-3.0-or-later (R2). Usable from this build tree too (BSecret_DIR=<build>).
