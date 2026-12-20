@@ -110,8 +110,25 @@ void Core::lock()
     m_vault = {};
     m_grants.clear();
     m_sshGrants.clear();
+    if (m_cardEvents && m_custodies.card)
+        m_custodies.card->unwatch();
+    m_cardEvents.reset();
     if (wasUnlocked)
         m_prompter->note(true);
+}
+
+void Core::checkCard()
+{
+    if (!m_cardEvents)
+        return;
+    const auto now = m_custodies.card->presence();
+    if (now && *now == *m_cardEvents)
+        return;
+    lock();
+    audit::event("lock",
+                 { { "exe", "-" },
+                   { "reason", now || now.error().code == Errc::NotFound ? "card-removed" : "card-unknown" },
+                   { "result", "ok" } });
 }
 
 crypto::Key Core::master() const
@@ -282,6 +299,15 @@ Result<void> Core::unlock()
     m_master = std::move(unlocked->master);
     m_cardPin = std::move(unlocked->cardPin);
     m_vault = std::move(*opened);
+    // Opened by the card: watch it from now on. A transport that cannot tell is not watched; a check that fails
+    // here fails closed: the count is 16 bits, so the next check locks.
+    if (unlocked->byCard && m_custodies.card) {
+        auto events = m_custodies.card->presence();
+        if (events)
+            m_cardEvents = *events;
+        else if (events.error().code != Errc::Unsupported)
+            m_cardEvents = 0x10000;
+    }
     m_prompter->note(false);
     return {};
 }

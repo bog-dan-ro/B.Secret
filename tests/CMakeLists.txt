@@ -21,7 +21,7 @@ add_dependencies(bsecret-test-identity bsecret-peer-helper)
 bsecret_test(bsecret-test-proto ProtoTests.cpp)
 target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 
-bsecret_test(bsecret-test-core CoreTests.cpp SshCoreTests.cpp SsoCoreTests.cpp)
+bsecret_test(bsecret-test-core CardWatchTests.cpp CoreTests.cpp SshCoreTests.cpp SsoCoreTests.cpp)
 target_link_libraries(bsecret-test-core PRIVATE bsecret_core PkgConfig::sodium OpenSSL::Crypto)
 
 # The core's confinement, one case per restriction, in forked children; and the broker's flags.

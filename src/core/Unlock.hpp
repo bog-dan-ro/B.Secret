@@ -28,6 +28,7 @@ struct Opened
 {
     SecureBuffer master;
     SecureBuffer cardPin;
+    bool byCard = false; // the card opened it: the core locks again when the card leaves its reader
 };
 // Errc::Policy when every recipient was cancelled or unusable; a prompt channel error as it came.
 Result<Opened> unlockMaster(const vault::Outer &outer, Prompter &prompter, const Custodies &custodies);

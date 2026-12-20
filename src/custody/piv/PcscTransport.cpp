@@ -30,6 +30,7 @@ Result<void> PcscTransport::open()
     }
     if (!reader)
         return failWith(SCARD_E_UNKNOWN_READER);
+    m_reader = reader;
 
     DWORD protocol = 0;
     rv = SCardConnect(m_context, reader, SCARD_SHARE_EXCLUSIVE, SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &m_card,
@@ -60,6 +61,36 @@ Result<size_t> PcscTransport::transmit(ByteView command, std::span<uint8_t> resp
     if (rv != SCARD_S_SUCCESS)
         return fail(Errc::Transport, rv);
     return length;
+}
+
+Result<uint32_t> PcscTransport::presence()
+{
+    if (m_reader.empty())
+        return fail(Errc::Unsupported); // no session yet: no reader to watch
+    if (!m_watch && SCardEstablishContext(SCARD_SCOPE_SYSTEM, nullptr, nullptr, &m_watch) != SCARD_S_SUCCESS) {
+        m_watch = 0;
+        return fail(Errc::Transport);
+    }
+    SCARD_READERSTATE state{};
+    state.szReader = m_reader.c_str();
+    state.dwCurrentState = SCARD_STATE_UNAWARE;
+    const LONG rv = SCardGetStatusChange(m_watch, 0, &state, 1);
+    if (rv == SCARD_E_UNKNOWN_READER)
+        return fail(Errc::NotFound);
+    if (rv != SCARD_S_SUCCESS) {
+        unwatch(); // pcscd gone or restarted: a new context next time
+        return fail(Errc::Transport, rv);
+    }
+    if (!(state.dwEventState & SCARD_STATE_PRESENT))
+        return fail(Errc::NotFound);
+    return static_cast<uint32_t>((state.dwEventState >> 16) & 0xffff);
+}
+
+void PcscTransport::unwatch()
+{
+    if (m_watch)
+        SCardReleaseContext(m_watch);
+    m_watch = 0;
 }
 
 void PcscTransport::close(bool reset)

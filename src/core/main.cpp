@@ -112,8 +112,12 @@ int serve(core::Core &core, int broker, int brokerPidfd)
         return fatal("receive buffer", rx.error());
     pollfd fds[] = { { broker, POLLIN, 0 }, { kPromptFd, 0, 0 }, { brokerPidfd, POLLIN, 0 } };
     for (;;) {
-        if (poll(fds, 3, -1) < 0) {
-            if (errno == EINTR)
+        // Opened by the card: look at it before each request and every second while waiting (lock on removal).
+        const int ready = poll(fds, 3, core.watchingCard() ? core::Core::kCardCheckMs : -1);
+        const int error = errno;
+        core.checkCard();
+        if (ready < 0) {
+            if (error == EINTR)
                 continue;
             return 1;
         }

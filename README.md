@@ -64,6 +64,9 @@ bsecret lock
 bsecret sso on                             # single sign-on: B.QS asks you to confirm; off needs none
 ```
 
+Taking out the card that opened the vault locks it again (a vault opened otherwise stays open until
+`bsecret lock`).
+
 Every entry belongs to the program that stored it (its executable's path); another program cannot
 find, read or use it. `bsecret --help` lists every command.
 

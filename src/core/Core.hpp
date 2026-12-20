@@ -36,6 +36,14 @@ public:
     bool locked() const { return m_master.size() == 0; }
     void lock();
 
+    // The lock on card removal: while the vault is open through the card, whether that card is still in its
+    // reader as it was at the unlock. Absent, taken out and put back since, or a check that fails: the vault
+    // is locked (audit "lock reason=card-removed|card-unknown"). The caller checks before each request and
+    // every kCardCheckMs while waiting.
+    static constexpr int kCardCheckMs = 1000;
+    bool watchingCard() const { return m_cardEvents.has_value(); }
+    void checkCard();
+
 private:
     Core(std::string dir, Fd lock, std::unique_ptr<Prompter> prompter, Custodies custodies, SecureBuffer reply,
          SecureBuffer out);
@@ -82,6 +90,7 @@ private:
     // empty; and the SSH "until lock" grants, per program (owner) and host key.
     SecureBuffer m_cardPin;
     std::set<std::pair<Bytes, Bytes>> m_sshGrants;
+    std::optional<uint32_t> m_cardEvents; // while opened by the card: its reader's event count at the unlock
     // For the request's audit line: the id a Store made, the consent decision of a Get, and why single
     // sign-on did not release a marked entry while it was on.
     std::optional<proto::SecretId> m_storedId;

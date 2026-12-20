@@ -36,6 +36,11 @@ public:
     bool present = true;
     bool authKey = true; // whether 9A holds a key
     int opens = 0, verifies = 0, signatures = 0, resets = 0;
+    // The reader as presence() sees it: its count of card events, whether it can tell at all, a failing check.
+    uint32_t events = 0;
+    bool canTell = true;
+    bool presenceFails = false;
+    int presenceChecks = 0, unwatches = 0;
 
     Result<void> open() override
     {
@@ -51,6 +56,18 @@ public:
             ++resets;
         }
     }
+    Result<uint32_t> presence() override
+    {
+        ++presenceChecks;
+        if (!canTell)
+            return fail(Errc::Unsupported);
+        if (presenceFails)
+            return fail(Errc::Transport, 0x8010001D); // SCARD_E_NO_SERVICE
+        if (!present)
+            return fail(Errc::NotFound);
+        return events;
+    }
+    void unwatch() override { ++unwatches; }
     Result<size_t> transmit(ByteView c, std::span<uint8_t> out) override
     {
         Bytes r = answer(c);

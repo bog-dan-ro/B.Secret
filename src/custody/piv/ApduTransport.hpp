@@ -21,6 +21,13 @@ public:
     // Ends the session. reset: the card is reset while the transaction still holds it, so a
     // verified PIN never outlives the session.
     virtual void close(bool reset) = 0;
+
+    // For the lock on card removal: the card in the reader the last session used, as the reader's count of
+    // insertions and removals while a card is in it; NotFound when none is (or the reader is gone);
+    // Unsupported for a transport that cannot tell. Opens no card session.
+    virtual Result<uint32_t> presence() { return fail(Errc::Unsupported); }
+    // Releases what presence() keeps open.
+    virtual void unwatch() { }
 };
 
 } // namespace bsecret::piv

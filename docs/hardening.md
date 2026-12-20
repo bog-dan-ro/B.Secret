@@ -145,7 +145,7 @@ as `\xHH`, so an executable's path cannot forge a field or a line:
 | `sso` | `exe`, `state` (`on`, `off`), `result` |
 | `enrol` | `exe`, `custodies`, `result` |
 | `ssh-sign` | `exe` (the program that connected to the agent socket), `starter`, `user`, `host` (the confirmed name, else the host key's fingerprint), `decision` (as `get`), `result` |
-| `lock` | `exe`, `reason`, `result` |
+| `lock` | `exe` (`-` when the core locks by itself), `reason` (`request`; `card-removed`, `card-unknown` when the card that opened the vault left its reader or could not be checked), `result` |
 | `refused` | `reason`: `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner`; on the agent socket also `agent-forwarding`, `session-bind` (a second one), with `socket=ssh-agent` for the identity reasons |
 | `bus-name-taken` | `name`, `owner` (the program that holds `org.freedesktop.secrets`) |
 

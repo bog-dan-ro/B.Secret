@@ -69,7 +69,11 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   no consent (the caller writes its own entry, as with `Store`). The three ops were added for the Secret
   Service shim ([secret-service.md](secret-service.md)).
 - A request that needs the master while the vault is locked waits for the unlock prompt; a cancelled
-  prompt answers `Policy`. `Unlock` does only that. `Lock` wipes the master.
+  prompt answers `Policy`. `Unlock` does only that. `Lock` wipes the master. The core also locks by itself
+  when the vault was opened with the card and that card leaves its reader: it asks pcscd for the reader's state
+  (no card session) before each request and every second while idle, and locks when the card is absent, when
+  the reader's count of card events has changed since the unlock (taken out and put back), or when it cannot
+  tell. A vault opened with a passphrase, the TPM or the recovery key is not watched.
 - `Ask` is another program's question, sent by `bsecret-askpass` or `pinentry-bsecret`
   ([askpass-pinentry.md](askpass-pinentry.md)): B.QS draws it with the program that started the caller (and
   who started that one) above the text, and the answer goes back; nothing is stored. It needs no vault and

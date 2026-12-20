@@ -129,6 +129,7 @@ Result<Opened> unlockMaster(const vault::Outer &outer, Prompter &prompter, const
             if (master) {
                 logUnlock(r.type, "ok");
                 opened.master = std::move(*master);
+                opened.byCard = r.type == vault::kTypePivP384;
                 return opened;
             }
             logUnlock(r.type, master.error());
