@@ -12,6 +12,7 @@ ctest --test-dir "$build" --output-on-failure
 rm -rf /tmp/bsecret-test
 install -d -m 755 /tmp/bsecret-test
 find "$build/tests" -maxdepth 1 -type f -name 'bsecret-*' -perm -u+x -exec install -m 755 {} /tmp/bsecret-test/ \;
+cp -P "$build"/src/libbsecret-session.so* /tmp/bsecret-test/ # beside bsecret-test-session, which looks there
 cp -r "$src/tests/apdu" /tmp/bsecret-test/ && chmod -R a+rX /tmp/bsecret-test/apdu
 install -d -m 755 /tmp/bsecret-test/libexec # bsecret-core finds bsecretd in its own directory
 install -m 755 "$build/libexec/bsecret-core" "$build/libexec/bsecretd" /tmp/bsecret-test/libexec/

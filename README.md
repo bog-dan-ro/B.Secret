@@ -81,6 +81,7 @@ unlock, before it may ([docs/manager.md](docs/manager.md)).
 | `src/base` | little-endian Reader/Writer, `Fd`, `SecureArena` (mlocked, not dumped, not forked, sealed), the audit log, the process flags both programs set | libc |
 | `src/identity` | the peer of a connected AF_UNIX socket from the kernel (`SO_PEERPIDFD`, `PIDFD_GET_INFO`, exe through the pidfd) and its owner id `exe:<path>`; the single sign-on check of a peer (`Clean`: tracer, mapped files, Yama) | libc |
 | `src/proto` | frame codecs of the native API, broker↔core and prompt channels ([docs/protocols.md](docs/protocols.md)); the SSH agent protocol and SSH blobs ([docs/ssh-agent.md](docs/ssh-agent.md)) | base, identity (its `Clean` value) |
+| `src/session` | `BSecret::Session` (`libbsecret-session.so`), for the desktop that runs B.Secret: starts `bsecret-core` and holds its prompt channel, turns each prompt into texts, fields and buttons to draw and into the answer, the session's mark ([docs/session.md](docs/session.md)) | base, proto, Qt Core; **nothing else** (tested) |
 | `src/crypto` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256, Argon2id, BLAKE2b MAC, padding, P-384 checks and ephemeral ECDH; for the SSH agent SHA-2, HMAC-SHA1 and Ed25519/ECDSA/RSA verification | the only user of libsodium and libcrypto |
 | `src/vault` | vault format v1 ([docs/vault-format.md](docs/vault-format.md)): codec, key schedule, atomic file write, lock | base, crypto |
 | `src/custody` | recipients that open the master key: recovery key (also the software test custody), passphrase | vault |
@@ -93,15 +94,17 @@ unlock, before it may ([docs/manager.md](docs/manager.md)).
 | `data/dbus` | the config of the session bus B.QS starts: `org.freedesktop.secrets` kept for B.Secret, no monitoring | — |
 | `fuzz` | libFuzzer targets: the vault parsers (and, when built, the TPM blobs), every protocol decoder, the card's answers (`fuzz/run.sh BUILD_DIR [SECONDS] [vault\|proto\|piv]`) | host only |
 
-## For B.QS
+## For a desktop
 
-`find_package(BSecret CONFIG)` gives `BSecret::Prompt` (the prompt channel's codec, headers under
-`bsecret/proto/`), `BSecret_CORE`, the `bsecret-core` to start with the prompt channel as fd 3,
-`BSecret_CLI`, the `bsecret` client, and `BSecret_SESSION_BUS_CONFIG`, the config to start the session's
-bus with (`dbus-run-session --config-file`).
+`find_package(BSecret CONFIG)` gives `BSecret::Session`, the library a desktop runs B.Secret with
+([docs/session.md](docs/session.md)); `BSecret_CORE`, the `bsecret-core` to give it; `BSecret_CLI`, the
+`bsecret` client; `BSecret_ASKPASS`; `BSecret_SESSION_BUS_CONFIG`, the config to start the session's
+bus with (`dbus-run-session --config-file`); and `BSecret::Prompt`, the prompt channel's codec, for the
+desktop's own tests. B.QS is the desktop that uses it.
 From an installed package, or straight from a build tree with `-DBSecret_DIR=<B.Secret build dir>`.
 
 ## License
 
-GPL-3.0-or-later (`LICENSE`), except `BSecret::Prompt` — `src/base/{Bytes,Error}` and
-`src/proto/{Wire,Prompt}` — which other programs link: LGPL-3.0-or-later (`COPYING.LESSER`).
+GPL-3.0-or-later (`LICENSE`), except what other programs link, LGPL-3.0-or-later (`COPYING.LESSER`):
+`BSecret::Session` — `src/session` — and `BSecret::Prompt` — `src/base/{Bytes,Error}` and
+`src/proto/{Wire,Prompt}`.

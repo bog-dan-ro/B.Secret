@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // The prompt channel, bsecret-core <-> B.QS over the socketpair B.QS hands the core as fd 3
 // (docs/protocols.md §3, decision 6). The core asks; B.QS draws the prompt and answers. PINs and
-// consent answers travel only here, never through the broker.
-// To be installed for B.QS (LGPL, include/bsecret/) once B.QS uses it; until then it lives with the
-// other codecs.
+// consent answers travel only here, never through the broker. The desktop's end is src/session/
+// (docs/session.md), which turns these messages into the prompts to draw.
 #pragma once
 
 #include "Wire.hpp"
@@ -220,6 +219,7 @@ using Answer = std::variant<UnlockAnswer, Consent, SshAnswer, LaunchAnswer>;
 // Whether a prompt is answered with a secret (UnlockAnswer) rather than a Consent (or an SshAnswer).
 bool takesSecret(uint16_t promptType);
 Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint32_t id, const Answer &answer);
+// A refusal, for any message that takes an answer, of a type known here or not.
 Result<ByteView> encodeAnswerError(std::span<uint8_t> out, uint16_t promptType, uint32_t id, Error error);
 struct DecodedAnswer
 {
