@@ -28,6 +28,7 @@ target_link_libraries(bsecret_proto PUBLIC bsecret_identity) # the broker's word
 
 # The only library that may include sodium.h or openssl/*.
 add_library(bsecret_crypto STATIC
+    crypto/Block.cpp
     crypto/Crypto.hpp
     crypto/P384.cpp
     crypto/Sodium.cpp
@@ -60,6 +61,7 @@ endif()
 
 # bsecret-core's request handling, unlock and prompt client; the executable comes with the broker.
 add_library(bsecret_core STATIC
+    core/Card.cpp
     core/Confine.cpp core/Confine.hpp
     core/Core.cpp core/Core.hpp
     core/Custody.cpp
@@ -125,6 +127,7 @@ install(TARGETS bsecret bsecret-askpass pinentry-bsecret RUNTIME DESTINATION ${C
 if(BSECRET_WITH_MANAGER)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
     add_library(bsecret_manager_ui STATIC
+        manager/Card.cpp manager/Card.hpp
         manager/Connection.cpp manager/Connection.hpp
         manager/Custodies.cpp manager/Custodies.hpp
         manager/EntryDialog.cpp manager/EntryDialog.hpp

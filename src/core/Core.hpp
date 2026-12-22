@@ -86,8 +86,14 @@ private:
     // through it, retyped or new (how: "retyped" or "new").
     Result<ByteView> custodySet(const proto::Peer &peer, const proto::Header &h, const proto::CustodySetRequest &r);
     Result<vault::Recipient> recoveryAgain(const vault::Recipient &old, crypto::Key master, const char *&how);
-    // What the card holds, read without a PIN: behind the gate only, since the setup needs it before any vault exists.
+    // The smart card (Card.cpp): what it holds and its tries, read without a PIN; its PIN and PUK; a key generated in an
+    // empty retired slot. Behind the gate only, since the setup needs them before any vault exists; the CardSecret
+    // prompts are the confirmation. askCard: one value typed in B.QS, copied into the arena.
     Result<ByteView> cardInfo(const proto::Header &h);
+    Result<ByteView> cardPin(const proto::Peer &peer, const proto::Header &h, const proto::CardPinRequest &r);
+    Result<ByteView> cardGenerate(const proto::Peer &peer, const proto::Header &h, const proto::CardGenerateRequest &r);
+    Result<SecureBuffer> askCard(const proto::CardSecretPrompt &prompt);
+    std::set<uint8_t> vaultSlots() const; // the card slots the vault's custodies use
     // B.Secret's SSH agent (Ssh.cpp): the card's key, a signature after consent. Need no vault.
     Result<ByteView> sshIdentities(const proto::Header &h);
     Result<ByteView> sshSign(const proto::Peer &peer, const proto::Header &h, const proto::SshSignRequest &r);

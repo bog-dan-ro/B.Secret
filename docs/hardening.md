@@ -146,14 +146,16 @@ as `\xHH`, so an executable's path cannot forge a field or a line:
 | `manager` | `exe` (the manager), `decision` (`granted`, `denied`): B.QS's ManagerAccess prompt |
 | `manager-list` | `exe`, `entries`: the manager starts listing every program's entries |
 | `enrol` | `exe`, `custodies`, `result` |
+| `card-pin` | `exe` (the manager), `action` (`change-pin`, `change-puk`, `unblock-pin`), `result`, `detail` when it failed (the tries left after a refused PIN or PUK) ([manager.md](manager.md)) |
+| `card-generate` | `exe` (the manager), `slot` (hex), `reason` (`not-retired`, `custody`, `holds-key`, or `-`), `result` |
 | `custody` | `exe` (the manager), `custodies` (the types after the change, in order), `removed` (the types removed, `-` for none), `rotated` (`yes`: a new master), `recovery` (`retyped`, `new`, or `-`: how a vault's recovery key went through a new master), `result` ([manager.md](manager.md)) |
 | `ssh-sign` | `exe` (the program that connected to the agent socket), `starter`, `user`, `host` (the confirmed name, else the host key's fingerprint), `decision` (as `get`), `result` |
 | `lock` | `exe` (`-` when the core locks by itself), `reason` (`request`; `card-removed`, `card-unknown` when the card that opened the vault left its reader or could not be checked), `result` |
-| `refused` | `reason`: `manager` (a manager operation — `CardInfo` and `CustodySet` included — from anyone but the installed manager, clean, started by B.QS; with `exe` and `sso`), `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner`; on the agent socket also `agent-forwarding`, `session-bind` (a second one), with `socket=ssh-agent` for the identity reasons |
+| `refused` | `reason`: `manager` (a manager operation — `CustodySet` and the card's included — from anyone but the installed manager, clean, started by B.QS; with `exe` and `sso`), `peer` (the core's re-check of the broker's word), `malformed-forward`, `oversized-forward`, `oversized`, `unidentifiable`, `uid`, `owner`; on the agent socket also `agent-forwarding`, `session-bind` (a second one), with `socket=ssh-agent` for the identity reasons |
 | `bus-name-taken` | `name`, `owner` (the program that holds `org.freedesktop.secrets`) |
 
-Never logged: values, PINs, passphrases, recovery keys, labels (a card custody's too), attributes, collection
-names, message bytes. Not logged: `Status`, `Search`, `Item` (frequent, release nothing) and `CardInfo` (public key
+Never logged: values, PINs, PUKs, the card's management key, passphrases, recovery keys, labels (a card custody's
+too), attributes, collection names, message bytes. Not logged: `Status`, `Search`, `Item` (frequent, release nothing) and `CardInfo` (public key
 metadata any process of the user can read from the card itself). What a reader of the journal —
 any process of the user, or someone with the disk — learns: which programs used B.Secret, when, with
 which (random) secret ids, and when the vault was unlocked and locked.
@@ -166,5 +168,8 @@ does not pass it to the core.
 - The core sets `TSS2_LOG=all+none`: a planted vault cannot make the TSS write to its log.
 - `memfd_secret` is not used for the arena: it would only add protection from the kernel, which is out of
   scope (design §18), and while any secret memory exists the kernel refuses hibernation.
-- `fuzz/run.sh BUILD_DIR [SECONDS] piv` fuzzes the card's answers: `readSlotKey`, `pinTries` and `unwrap`
-  against a transport that returns fuzzer-chosen responses, seeded with the recorded test card session.
+- `fuzz/run.sh BUILD_DIR [SECONDS] piv` fuzzes the card's answers: `readSlotKey`, `pinTries`, `unwrap` and the
+  manager's `cardState`, `pukTries`, `changePin` and `generate` against a transport that returns fuzzer-chosen
+  responses, seeded with every recorded test card session (`tests/apdu/`).
+- The card's management key is 3DES or AES, both in libcrypto's default provider (`crypto::blockCipher`, one block,
+  ECB); single DES, which would need the legacy provider and so a config file, is never used.

@@ -2,10 +2,10 @@
 
 `bsecret-manager`, shown as **B.Secret** in the applications menu: every program's entries in one window, by group
 and by program, with their values on request, and create, edit, move, delete and "ask again"; the vault's setup and
-its custodies (handoff 10, approved 2026-12-20). It is a Qt Widgets program and the only part of B.Secret that links Qt; it holds no key and
+its custodies; the smart card (handoff 10, approved 2026-12-20). It is a Qt Widgets program and the only part of B.Secret that links Qt; it holds no key and
 links no crypto, card or TPM library (a test checks its ELF NEEDED list). Code: `src/manager/`; tests:
-`tests/ManagerTests.cpp` (the window against a fake broker, offscreen), `tests/ManagerCoreTests.cpp` and
-`tests/CustodyCoreTests.cpp` (the core's side).
+`tests/ManagerTests.cpp` (the window against a fake broker, offscreen), `tests/ManagerCoreTests.cpp`,
+`tests/CustodyCoreTests.cpp` and `tests/CardCoreTests.cpp` (the core's side).
 
 Every other client of B.Secret sees only its own entries ([protocols.md](protocols.md) §1). The manager sees all of
 them, so whoever could act as the manager would have that power. Same-user malware is the threat (design §2); what
@@ -34,8 +34,10 @@ included, until your secrets are locked again". A yes holds for this manager pro
 vault locks; a no, or any other process, asks again. Failing the gate is audited as `refused reason=manager`, the
 answer as `manager decision=granted|denied`.
 
-`CardInfo` (op 22) passes the gate only: it reads public key metadata from the card and is needed before any vault
-exists, so there is nothing to unlock and no grant to ask for.
+The card's operations — `CardInfo`, `CardPin` and `CardGenerate` (ops 22–24) — pass the gate only: the setup needs
+them before any vault exists, so there is nothing to unlock and no grant to ask for. `CardInfo` reads public metadata;
+the other two are confirmed by B.Secret's `CardSecret` prompt in which the user types the PIN, the PUK or the
+management key (decision D1: that prompt is the confirmation).
 
 Lock, Unlock, Status, Enrol and single sign-on are ordinary operations, which the manager uses like any client.
 
@@ -72,7 +74,9 @@ them:
 
 - each retired card slot (82–95) that holds a P-384 key, with a label to type — the manager asks `CardInfo`, which
   reads GET METADATA of each slot (no PIN, no try spent); a slot with another key is listed as not usable, and
-  without a card the page says so and offers to look again;
+  without a card (or a reader) the page says so and offers to look again; when the card has an empty retired slot,
+  **Generate a P-384 key in card slot …** makes one there (below, "The smart card") and the page reads the card
+  again;
 - this computer's TPM, when `Status` says the core has one (the core makes a TPM custody only where `/dev/tpmrm0` or
   `/dev/tpm0` exists);
 - a passphrase;
@@ -81,13 +85,15 @@ them:
 The first P-384 card key and the recovery key are chosen to begin with (enrolment decision E6). **Create vault**
 sends the ordinary `Enrol` with that list: B.QS confirms it, asks for the TPM PIN or the passphrase and shows the
 recovery key in B.Secret's own prompts, and the window then opens the new vault (B.QS asks for the manager's access
-once). Generating a key on the card is stage 3; until then a slot needs a key made with `yubico-piv-tool`.
+once).
 
 ## Custodies
 
 **Custodies** in the toolbar opens the list of what opens the vault, in the order B.Secret tries it, with Add (a free
-card slot holding a P-384 key, the TPM, a passphrase, a recovery key — one of each but the cards), Remove, Change (a
-new TPM PIN, passphrase or recovery key), Move up and Move down. Nothing is sent until **Apply**; then the whole list
+card slot holding a P-384 key, a new key generated in the first empty retired slot, the TPM, a passphrase, a recovery
+key — one of each but the cards), Remove, Change (a new TPM PIN, passphrase or recovery key), Move up and Move down. A
+new key is made at once (B.QS asks for the card's management key) and then listed like any other card slot: it is
+added to the vault only on Apply. Nothing is sent until **Apply**; then the whole list
 goes to the core as one `CustodySet`, each item "keep custody #i" or "new: type, slot, label". The dialog says
 beforehand what the change will ask for. The last custody cannot be removed.
 
@@ -110,6 +116,37 @@ PINs, passphrases and recovery keys pass only through B.QS's prompts to the core
 While the vault is open through the card (the lock on card removal, [protocols.md](protocols.md) §1), removing the
 card's custody does not end the watch: the vault was opened with that card and the core still holds its PIN for the
 SSH agent, so taking the card out still locks the vault and drops the PIN, until the next lock.
+
+## The smart card
+
+**Card** in the toolbar opens the card's page, read with `CardInfo` — empty VERIFYs and GET METADATA, so no PIN and no
+try is spent (a few seconds on the blade's reader):
+
+- the reader and the card; the PIN's and the PUK's tries left;
+- the management key's algorithm (3DES, AES-128/192/256) and whether it is still the factory default. A card that
+  does not say (PivApplet 0.9.0's GET METADATA of 9B has no such flag) gets the same warning in a conditional form:
+  if it was never changed, anyone who holds the card can replace its keys. The manager does not change the
+  management key; `yubico-piv-tool -a set-mgm-key` does;
+- every slot the card has — 9A, 9C, 9D, 9E and the retired 82–95 — empty or its key's algorithm, and who uses it:
+  the vault (a card custody of it, with its label) or the SSH agent (9A, while it is on).
+
+Its actions, each one card session that ends with a card reset:
+
+- **Change PIN**, **Change PUK**, **Unblock PIN** (`CardPin`): B.QS asks for the current PIN (or the PUK), with the
+  tries left, then for the new PIN (or PUK) twice — in two `CardSecret` prompts, and only then does the core use the
+  card: CHANGE REFERENCE DATA, or RESET RETRY COUNTER with the PUK. A wrong value is said with the tries left; there is
+  no second attempt in the same request. A PIN another PC/SC client left verified is reset first, so that the card
+  checks the one typed. While the vault is open the core keeps its copy of the PIN (the SSH agent's) in step with a
+  new PIN.
+- **Generate a P-384 key here** (`CardGenerate`), for an empty retired slot only: B.QS asks for the management key
+  (its hexadecimal digits, as many as the card's algorithm takes); the core authenticates with it (GENERAL
+  AUTHENTICATE on 9B, both ways: the card's witness decrypted, and a challenge of the core's the card must encrypt),
+  then GENERATE ASYMMETRIC KEY PAIR. No certificate is written: B.Secret reads the public key through GET METADATA.
+  The core refuses (Policy, before any prompt) 9A, 9C, 9D and 9E — the SSH agent's key and the certificates stay
+  untouched — a slot a custody of the vault uses, and a slot that holds a key: another vault, on another computer,
+  may use it, which this core cannot know.
+
+PINs, PUKs and the management key go from B.QS's prompt to the core, never through the manager.
 
 ## The manager process
 
@@ -134,7 +171,9 @@ the manager's window). PINs, passphrases and recovery keys never do: they stay o
 `manager-list exe=… entries=N` when a listing starts; a value released to the manager is `get exe=<program> id=…
 decision=manager`; changes are `store`, `update`, `delete` and `unmark` lines per entry with `by=manager`. A custody
 change is one `custody` line: the types after it, the types removed, whether the master changed, how the recovery key
-went through it (`retyped`, `new`), and the result; never a label. Setting up is the ordinary `enrol` line. `exe` is
+went through it (`retyped`, `new`), and the result; never a label. Setting up is the ordinary `enrol` line. A card
+operation is one `card-pin` line (the action, the result, and the tries left after a refused value) or one
+`card-generate` line (the slot, why it was refused, the result); never a PIN, a PUK or a key. `exe` is
 the program the entry belongs to (its path, as in every other line; the manager's own for a Personal entry), so a
 program's history reads the same whoever touched its entries ([hardening.md](hardening.md)).
 
@@ -150,5 +189,8 @@ absolute `Exec` the core expects. A tree installed under another prefix than it 
 - Outside B.QS there is no launch record, so the manager lists nothing (B.Secret itself runs only under B.QS today).
 - A machine with Yama 0 lets no manager in (as single sign-on).
 - What the manager shows is on the screen: a screenshot the user takes, or someone looking, sees it.
-- The smart card's own management — PIN and PUK, key generation — is stage 3. The setup page needs a P-384 key already
-  in a retired slot.
+- The manager neither changes the card's management key nor removes a key from a slot: `yubico-piv-tool` does.
+- PivApplet 0.9.0 implements the retired slots 82–8C only (8D–95 answer 6A86, and are not listed), and does not say
+  whether its management key is the factory default.
+- Never let the PUK run out: then only erasing the card's keys is left (PivApplet 0.9.0 erases every private key at
+  the next wrong PIN once the PUK is blocked).

@@ -2,14 +2,17 @@
 // bsecret-manager's window (handoff 10, docs/manager.md): every program's entries by group and by program, the value
 // on request (masked, shown, copied), and create / edit / delete / move / un-mark, lock and single sign-on. B.Secret
 // asks the user once per manager process (B.QS's ManagerAccess prompt) before it lists anything. With no vault, the
-// setup page creates one; the custodies dialog changes what opens it (stage 2).
+// setup page creates one; the custodies dialog changes what opens it (stage 2); the card dialog shows the smart card and
+// changes its PIN and PUK or generates a key (stage 3).
 #pragma once
 
+#include "Card.hpp"
 #include "Custodies.hpp"
 #include "EntryDialog.hpp"
 #include "EntryModel.hpp"
 
 #include <QMainWindow>
+#include <QPointer>
 
 #include <functional>
 #include <optional>
@@ -77,6 +80,10 @@ public:
     void selectRow(int sourceRow);
     void enrol(); // the setup page's choices: Enrol
     void editCustodies(); // the custodies dialog, then CustodySet
+    void showCard(); // the card dialog
+    CardDialog *cardDialog() const { return m_cardDialog; }
+    // CardGenerate: a P-384 key in an empty retired slot; done gets an empty text, or what went wrong.
+    void generateKey(uint8_t slot, std::function<void(const QString &error)> done);
 
 private:
     struct Status
@@ -152,6 +159,8 @@ private:
     QAction *m_lock = nullptr;
     QAction *m_sso = nullptr;
     QAction *m_custodies = nullptr;
+    QAction *m_card = nullptr;
+    QPointer<CardDialog> m_cardDialog;
     QAction *m_refresh = nullptr;
     QTimer *m_poll = nullptr;
     QTimer *m_clipboard = nullptr;

@@ -114,7 +114,10 @@ MainWindow::MainWindow(QWidget *parent)
         return QInputDialog::getText(this, title, label, QLineEdit::Normal, initial).trimmed();
     };
     m_editCustodies = [this](const QList<Custody> &current, const Machine &machine) -> std::optional<QList<Choice>> {
-        CustodyDialog dialog(current, machine, this);
+        CustodyDialog dialog(
+                current, machine,
+                [this](uint8_t slot, std::function<void(const QString &)> done) { generateKey(slot, std::move(done)); },
+                this);
         if (dialog.exec() != QDialog::Accepted || !dialog.changed())
             return std::nullopt;
         return dialog.choices();
@@ -158,6 +161,9 @@ void MainWindow::buildUi()
                                      &MainWindow::editCustodies);
     m_custodies->setToolTip(tr("What opens your vault: cards, TPM, passphrase, recovery key"));
     m_custodies->setEnabled(false);
+    m_card = toolbar->addAction(QIcon::fromTheme(QStringLiteral("auth-sim")), tr("Card"), this, &MainWindow::showCard);
+    m_card->setToolTip(tr("The smart card: its PIN and PUK, its keys, a new key"));
+    m_card->setEnabled(false);
     m_sso = toolbar->addAction(tr("Single sign-on"));
     m_sso->setCheckable(true);
     m_sso->setToolTip(tr("Let programs started from the applications menu fetch the secrets you allowed “always” "
@@ -300,6 +306,15 @@ void MainWindow::buildUi()
     connect(m_setup, &SetupPage::create, this, &MainWindow::enrol);
     connect(m_setup, &SetupPage::lookAgain, this,
             [this] { lookAtCard([this](const Machine &m) { m_setup->setMachine(m); }); });
+    connect(m_setup, &SetupPage::generate, this, [this](uint8_t slot) {
+        m_setup->setBusy(true);
+        generateKey(slot, [this](const QString &error) {
+            m_setup->setBusy(false);
+            if (!error.isEmpty())
+                statusBar()->showMessage(tr("No key was generated: %1").arg(error), 8000);
+            lookAtCard([this](const Machine &m) { m_setup->setMachine(m); });
+        });
+    });
 
     m_pages = new QStackedWidget;
     m_pages->addWidget(split);
@@ -370,13 +385,8 @@ void MainWindow::lookAtCard(std::function<void(const Machine &)> use)
     m_connection->call(proto::CardInfoRequest{}, [this, use = std::move(use)](const Result<proto::DecodedReply> &r) {
         Machine m;
         m.tpm = m_status.tpm;
-        if (r && !r->status) {
-            const auto &info = std::get<proto::CardInfoReply>(r->body);
-            m.cardRead = true;
-            m.card = info.present;
-            for (const proto::CardSlot &k : info.keys)
-                m.keys.append(k);
-        }
+        if (r && !r->status)
+            m = machineFrom(std::get<proto::CardInfoReply>(r->body), m_status.tpm);
         use(m);
     });
 }
@@ -404,6 +414,34 @@ void MainWindow::enrol()
         statusBar()->showMessage(tr("Your vault is created."), 5000);
         refreshStatus(true);
     });
+}
+
+void MainWindow::generateKey(uint8_t slot, std::function<void(const QString &error)> done)
+{
+    statusBar()->showMessage(tr("Answer B.Secret's question for the card's management key."));
+    m_connection->call(proto::CardGenerateRequest{ slot },
+                       [this, done = std::move(done)](const Result<proto::DecodedReply> &r) {
+                           if (!r || r->status)
+                               return done(cardErrorText(r ? *r->status : r.error()));
+                           statusBar()->showMessage(tr("A new key is on the card."), 5000);
+                           done({});
+                       });
+}
+
+// One card dialog at a time; it reads the card at once (CardInfo: no PIN, a few seconds).
+void MainWindow::showCard()
+{
+    if (m_cardDialog) {
+        m_cardDialog->raise();
+        return;
+    }
+    m_cardDialog = new CardDialog(m_connection, m_status.list, this);
+    m_cardDialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(m_cardDialog, &CardDialog::generated, this, [this] {
+        if (showsSetup())
+            lookAtCard([this](const Machine &m) { m_setup->setMachine(m); });
+    });
+    m_cardDialog->open();
 }
 
 void MainWindow::editCustodies()
@@ -463,6 +501,7 @@ void MainWindow::refreshStatus(bool openIfClosed)
         const bool changed =
                 !m_status.reached || s.locked != m_status.locked || s.custodies.empty() != m_status.custodies.isEmpty();
         m_status.reached = true;
+        m_card->setEnabled(true);
         m_status.locked = s.locked;
         m_status.sso = s.sso;
         m_status.tpm = s.tpm;

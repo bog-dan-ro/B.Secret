@@ -4,7 +4,7 @@
 // wrap the current master for the new custodies. Anything removed makes a new master (decision 5): every entry's data
 // key is wrapped again, a kept card is wrapped again from its public point, and every other custody is entered again
 // in B.QS — a TPM PIN, a passphrase, and the recovery key retyped or new. One commit at the end; a cancel at any step
-// writes nothing. And CardInfo: what the card holds, for the setup.
+// writes nothing.
 #include "Core.hpp"
 
 #include "Enrol.hpp"
@@ -234,21 +234,6 @@ Result<ByteView> Core::custodySet(const proto::Peer &peer, const proto::Header &
     if (!changed)
         return std::unexpected(changed.error());
     return proto::encodeReply(m_reply.span(), proto::Op::CustodySet, h.id, proto::EmptyReply{});
-}
-
-// The retired slots that hold a key, read without a PIN (no try spent): the manager offers the P-384 ones at setup.
-// No card, no reader, or a card that is not PIV: not present.
-Result<ByteView> Core::cardInfo(const proto::Header &h)
-{
-    proto::CardInfoReply out;
-    if (m_custodies.card) {
-        if (auto slots = piv::retiredSlots(*m_custodies.card)) {
-            out.present = true;
-            for (const piv::SlotAlg &s : *slots)
-                out.keys.push_back({ s.slot, s.alg });
-        }
-    }
-    return proto::encodeReply(m_reply.span(), proto::Op::CardInfo, h.id, out);
 }
 
 } // namespace bsecret::core

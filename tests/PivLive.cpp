@@ -3,11 +3,16 @@
 //   bsecret-piv-live [--readonly] [--record FILE] < pin
 //   bsecret-piv-live --sign [--record FILE] < pin: the SSH agent's card operations on slot 9A instead
 //   (readAuthKey, pinTries, signAuth of a fixed message's SHA-384, the signature checked on the host).
-//   bsecret-piv-live --slots [--record FILE]: the manager's CardInfo, GET METADATA of the retired slots (no PIN).
+//   bsecret-piv-live --info [--record FILE]: the manager's CardInfo (cardState: no PIN, no try spent).
+//   bsecret-piv-live --pin [--record FILE] < pin: the PIN changed to a temporary one and back (CHANGE REFERENCE DATA).
+//   bsecret-piv-live --puk [--record FILE] < puk: the PUK changed to a temporary one and back.
+//   bsecret-piv-live --unblock [--record FILE] < "puk\npin": RESET RETRY COUNTER with the PUK and the same PIN.
+//   bsecret-piv-live --generate SLOT [--record FILE] < management key (hex): a P-384 key in that empty retired slot.
 // readSlotKey, wrap a random master (host only), pinTries, unwrap (VERIFY + GENERAL
 // AUTHENTICATE, card reset), pinTries again: the PIN must not be verified any more.
 // Test-card rules: no VERIFY unless the counter is full (5, PivApplet's default), one VERIFY,
-// never retried; --readonly stops before it. --record writes the sessions for ReplayTransport.
+// never retried; --readonly stops before it. The same for the PUK (3): never a wrong PUK, every change undone in the
+// same run. --record writes the sessions for ReplayTransport.
 // Not part of ctest: it needs the card, and a logind seat session for a non-root user.
 #include "Transcript.hpp"
 #include "custody/piv/PcscTransport.hpp"
@@ -16,7 +21,9 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <fstream>
 #include <unistd.h>
 
@@ -27,6 +34,7 @@ namespace {
 
 constexpr uint8_t kSlot = 0x83; // a P-384 test key on the test card
 constexpr int kFullCounter = 5;
+constexpr int kFullPukCounter = 3; // PivApplet's PUK
 
 double since(Clock::time_point t0)
 {
@@ -94,26 +102,166 @@ int sign(ByteView pin, const char *record)
     return ok ? 0 : 1;
 }
 
-// The manager's setup (handoff 10, stage 2): which retired slots hold a key. No PIN, no try spent.
-int slots(const char *record)
+void record(const char *path, test::Transcript &t, const test::RecordingTransport &card)
+{
+    if (!path)
+        return;
+    t.events = card.events;
+    std::ofstream(path) << test::formatTranscript(t);
+    std::printf("  transcript written to %s\n", path);
+}
+
+// The manager's card page (handoff 10, stage 3): CardInfo's card state. No PIN, no try spent.
+int info(const char *path)
 {
     piv::PcscTransport pcsc;
     test::RecordingTransport card(pcsc);
     const auto t0 = Clock::now();
-    auto keys = piv::retiredSlots(card);
-    if (!keys)
-        return failed("retired slots", keys.error());
-    std::printf("  %-28s %8.1f ms  %zu slots hold a key\n", "retired slots (one session)", since(t0), keys->size());
-    for (const piv::SlotAlg &k : *keys)
-        std::printf("    slot %02X  alg %02X%s\n", k.slot, k.alg, k.alg == 0x14 ? " (P-384)" : "");
-    if (record) {
-        test::Transcript t;
-        t.events = card.events;
-        std::ofstream(record) << test::formatTranscript(t);
-        std::printf("  transcript written to %s\n", record);
-    }
+    auto state = piv::cardState(card);
+    if (!state)
+        return failed("card state", state.error());
+    std::printf("  %-28s %8.1f ms  PIN tries %d, PUK tries %d, management key alg %02X, default %s\n",
+                "card state (one session)", since(t0), state->pinTries, state->pukTries, state->keyAlg,
+                !state->keyDefault           ? "not said"
+                        : *state->keyDefault ? "yes"
+                                             : "no");
+    for (const piv::SlotAlg &k : state->slots)
+        std::printf("    slot %02X  alg %02X%s\n", k.slot, k.alg,
+                    k.alg == 0              ? " (empty)"
+                            : k.alg == 0x14 ? " (P-384)"
+                                            : "");
+    test::Transcript t;
+    record(path, t, card);
     std::puts("PASSED");
     return 0;
+}
+
+// Change the PIN (Pin) or the PUK (Puk) to a temporary value and back; each counter must be full first and after.
+int change(piv::PinChange what, ByteView value, const char *path)
+{
+    const bool pin = what == piv::PinChange::Pin;
+    const int full = pin ? kFullCounter : kFullPukCounter;
+    const ByteView temporary = view(pin ? "13572468" : "86421357");
+    piv::PcscTransport pcsc;
+    test::RecordingTransport card(pcsc);
+    const auto tries = [&]() { return pin ? piv::pinTries(card) : piv::pukTries(card); };
+    auto before = tries();
+    if (!before)
+        return failed("tries", before.error());
+    std::printf("  %-28s %d\n", pin ? "PIN tries" : "PUK tries", *before);
+    if (*before != full) {
+        std::printf("  counter %d, not %d: no change on a counter that is not full\nFAILED\n", *before, full);
+        return 1;
+    }
+    auto t0 = Clock::now();
+    if (auto changed = piv::changePin(card, what, value, temporary, full); !changed)
+        return failed("change to the temporary value", changed.error());
+    std::printf("  %-28s %8.1f ms\n", "changed (reset)", since(t0));
+    auto middle = tries();
+    t0 = Clock::now();
+    auto back = piv::changePin(card, what, temporary, value, middle ? *middle : -1);
+    if (!back) {
+        std::printf("  !!! the %s is now the temporary value %s: change it back by hand\n", pin ? "PIN" : "PUK",
+                    pin ? "13572468" : "86421357");
+        return failed("change back", back.error());
+    }
+    std::printf("  %-28s %8.1f ms\n", "changed back (reset)", since(t0));
+    auto after = tries();
+    if (!after)
+        return failed("tries after", after.error());
+    std::printf("  %-28s %d\n", "tries after", *after);
+    test::Transcript t;
+    t.values["value"] = Bytes(value.begin(), value.end()); // the test card's factory PIN or PUK
+    t.values["temporary"] = Bytes(temporary.begin(), temporary.end());
+    record(path, t, card);
+    const bool ok = *after == full;
+    std::puts(ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+}
+
+// RESET RETRY COUNTER with the right PUK and the PIN it already has: the PIN's counter full again, nothing else.
+int unblock(ByteView puk, ByteView pinValue, const char *path)
+{
+    piv::PcscTransport pcsc;
+    test::RecordingTransport card(pcsc);
+    auto pukLeft = piv::pukTries(card);
+    auto pinLeft = piv::pinTries(card);
+    if (!pukLeft || !pinLeft)
+        return failed("tries", !pukLeft ? pukLeft.error() : pinLeft.error());
+    std::printf("  PIN tries %d, PUK tries %d\n", *pinLeft, *pukLeft);
+    if (*pukLeft != kFullPukCounter) {
+        std::puts("  the PUK's counter is not full: no unblock\nFAILED");
+        return 1;
+    }
+    const auto t0 = Clock::now();
+    if (auto done = piv::changePin(card, piv::PinChange::Unblock, puk, pinValue, *pukLeft); !done)
+        return failed("unblock", done.error());
+    std::printf("  %-28s %8.1f ms\n", "unblocked (reset)", since(t0));
+    auto pinAfter = piv::pinTries(card);
+    auto pukAfter = piv::pukTries(card);
+    if (!pinAfter || !pukAfter)
+        return failed("tries after", !pinAfter ? pinAfter.error() : pukAfter.error());
+    std::printf("  PIN tries %d, PUK tries %d after\n", *pinAfter, *pukAfter);
+    test::Transcript t;
+    t.values["puk"] = Bytes(puk.begin(), puk.end());
+    t.values["pin"] = Bytes(pinValue.begin(), pinValue.end());
+    record(path, t, card);
+    const bool ok = *pinAfter == kFullCounter && *pukAfter == kFullPukCounter;
+    std::puts(ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+}
+
+// A P-384 key in an empty retired slot with the management key; the point checked against GET METADATA afterwards.
+int generateKey(uint8_t slot, ByteView keyHex, const char *path)
+{
+    piv::PcscTransport pcsc;
+    test::RecordingTransport card(pcsc);
+    const uint8_t refs[] = { piv::kManagementKey, slot };
+    auto algs = piv::algorithms(card, refs);
+    if (!algs)
+        return failed("algorithms", algs.error());
+    std::printf("  management key alg %02X, slot %02X alg %02X\n", (*algs)[0], slot, (*algs)[1]);
+    const size_t size = piv::managementKeySize((*algs)[0]);
+    if ((*algs)[1] != 0 || size == 0 || keyHex.size() != 2 * size) {
+        std::puts("  the slot holds a key, or the key does not fit the card's algorithm\nFAILED");
+        return 1;
+    }
+    Bytes key(size);
+    for (size_t i = 0; i < size; ++i)
+        key[i] = static_cast<uint8_t>(std::stoi(std::string(text(keyHex.subspan(2 * i, 2))), nullptr, 16));
+    Bytes challenge(
+            crypto::blockSize((*algs)[0] == piv::kAlg3Des ? crypto::BlockCipher::TripleDes : crypto::BlockCipher::Aes));
+    crypto::randomBytes(challenge);
+    const auto t0 = Clock::now();
+    auto made = piv::generate(card, slot, (*algs)[0], key, challenge);
+    if (!made)
+        return failed("generate", made.error());
+    std::printf("  %-28s %8.1f ms  point %02X%02X%02X...\n", "generated (reset)", since(t0), made->point[0],
+                made->point[1], made->point[2]);
+    auto read = piv::readSlotKey(card, slot);
+    if (!read)
+        return failed("read back", read.error());
+    const bool same = read->point == made->point;
+    std::printf("  %-28s %s\n", "GET METADATA's point", same ? "THE SAME" : "DIFFERENT");
+    test::Transcript t;
+    t.values["key"] = key; // the factory management key of the test card
+    t.values["challenge"] = challenge;
+    t.values["point"] = Bytes(made->point.begin(), made->point.end());
+    record(path, t, card);
+    std::puts(same ? "PASSED" : "FAILED");
+    return same ? 0 : 1;
+}
+
+// Everything on stdin, without the trailing newline.
+std::string input()
+{
+    std::string all;
+    char buffer[256];
+    for (ssize_t n; (n = read(STDIN_FILENO, buffer, sizeof buffer)) > 0;)
+        all.append(buffer, static_cast<size_t>(n));
+    while (!all.empty() && (all.back() == '\n' || all.back() == '\r'))
+        all.pop_back();
+    return all;
 }
 
 } // namespace
@@ -123,25 +271,46 @@ int main(int argc, char **argv)
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     bool readonly = false;
     bool signMode = false;
-    bool slotsMode = false;
+    const char *mode = nullptr; // --info, --pin, --puk, --unblock, --generate
+    int slot = 0;
     const char *record = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--readonly"))
             readonly = true;
         else if (!std::strcmp(argv[i], "--sign"))
             signMode = true;
-        else if (!std::strcmp(argv[i], "--slots"))
-            slotsMode = true;
-        else if (!std::strcmp(argv[i], "--record") && i + 1 < argc)
+        else if (!std::strcmp(argv[i], "--info") || !std::strcmp(argv[i], "--pin") || !std::strcmp(argv[i], "--puk")
+                 || !std::strcmp(argv[i], "--unblock"))
+            mode = argv[i];
+        else if (!std::strcmp(argv[i], "--generate") && i + 1 < argc) {
+            mode = argv[i];
+            slot = static_cast<int>(std::strtol(argv[++i], nullptr, 16));
+        } else if (!std::strcmp(argv[i], "--record") && i + 1 < argc)
             record = argv[++i];
         else {
-            std::fprintf(stderr, "usage: %s [--readonly | --sign | --slots] [--record FILE] < pin\n", argv[0]);
+            std::fprintf(stderr,
+                         "usage: %s [--readonly | --sign | --info | --pin | --puk | --unblock | --generate SLOT] "
+                         "[--record FILE] < pin\n",
+                         argv[0]);
             return 2;
         }
     }
     secureArena();
-    if (slotsMode)
-        return slots(record);
+    if (mode && !std::strcmp(mode, "--info"))
+        return info(record);
+    if (mode) {
+        const std::string in = input();
+        if (!std::strcmp(mode, "--generate"))
+            return generateKey(static_cast<uint8_t>(slot), view(in), record);
+        if (!std::strcmp(mode, "--unblock")) {
+            const size_t newline = in.find('\n');
+            if (newline == std::string::npos)
+                return 2;
+            return unblock(view(std::string_view(in).substr(0, newline)),
+                           view(std::string_view(in).substr(newline + 1)), record);
+        }
+        return change(!std::strcmp(mode, "--pin") ? piv::PinChange::Pin : piv::PinChange::Puk, view(in), record);
+    }
     std::printf("uid %d, slot %02X, %s\n", getuid(), kSlot, readonly ? "read-only (no VERIFY)" : "round trip");
 
     auto pin = secureArena().allocate(16);

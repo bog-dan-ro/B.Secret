@@ -257,7 +257,7 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     longer.push_back(0);
     CHECK_FALSE(decodeRequest(longer));
     Bytes unknown = label;
-    unknown[0] = static_cast<uint8_t>(Op::CardInfo) + 1; // the first type no op has
+    unknown[0] = static_cast<uint8_t>(Op::CardGenerate) + 1; // the first type no op has
     CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
 
     // Replies: Item answers with one item, Update and Unlock with nothing.
@@ -992,39 +992,77 @@ TEST_CASE("CustodySet (handoff 10, stage 2): keep and new items, bytes, round tr
 
 TEST_CASE("CardInfo and Status's TPM flag: bytes, round trips, bounds")
 {
-    // The manager's ops, which the broker checks clean for the core's gate: 17..22 (the live run found 21 and 22 left
-    // out of the broker's own range).
-    for (uint16_t op = 1; op <= 24; ++op)
-        CHECK(managerOp(static_cast<Op>(op)) == (op >= 17 && op <= 22));
+    // The manager's ops, which the broker checks clean for the core's gate: 17..24 (stage 2's live run found 21 and 22
+    // left out of the broker's own range).
+    for (uint16_t op = 1; op <= 26; ++op)
+        CHECK(managerOp(static_cast<Op>(op)) == (op >= 17 && op <= 24));
     CHECK(encoded(encodeRequest(buffer(), 2, CardInfoRequest{})) == hex("1600 0000 02000000"));
     roundTrip(CardInfoRequest{});
     CHECK(decodeRequest(hex("1600 0000 02000000 00")).error().code == Errc::Malformed);
 
-    // present u8, count u8, then (slot u8, alg u8) for each retired slot holding a key.
-    const Bytes info =
-            encoded(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, { { 0x83, 0x14 }, { 0x84, 0x11 } } }));
-    CHECK(info == hex("1680 0000 02000000 00 00000000 01 02 8314 8411"));
+    // reader u8, present u8, PIN tries i16, PUK tries i16, management key alg u8 and default u8, then count u8 x
+    // (slot, alg, used-by).
+    const CardInfoReply full{ true,
+                              true,
+                              5,
+                              3,
+                              0x03,
+                              KeyDefault::Unknown,
+                              { { 0x9A, 0x14, kUsedBySsh }, { 0x83, 0x14, kUsedByVault }, { 0x84, 0x00, 0 } } };
+    const Bytes info = encoded(encodeReply(buffer(), Op::CardInfo, 2, full));
+    CHECK(info == hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 03 9a1402 831401 840000"));
     auto d = decodeReply(info);
     REQUIRE(d);
     const auto &card = std::get<CardInfoReply>(d->body);
+    CHECK(card.reader);
     CHECK(card.present);
-    REQUIRE(card.keys.size() == 2);
-    CHECK(card.keys[1].slot == 0x84);
-    CHECK(card.keys[1].alg == 0x11);
+    CHECK(card.pinTries == 5);
+    CHECK(card.pukTries == 3);
+    CHECK(card.keyAlg == 0x03);
+    CHECK(card.keyDefault == KeyDefault::Unknown);
+    REQUIRE(card.cardSlots.size() == 3);
+    CHECK(card.cardSlots[0].usedBy == kUsedBySsh);
+    CHECK(card.cardSlots[1].usedBy == kUsedByVault);
+    CHECK(card.cardSlots[2].alg == 0);
     checkTruncations(info, decodeReply);
+    CHECK(encoded(encodeReply(buffer(), Op::CardInfo, 2, d->body)) == info);
+    // Nothing known: no reader, unknown tries.
     CHECK(encoded(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{}))
-          == hex("1680 0000 02000000 00 00000000 00 00"));
-    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ false, { { 0x83, 0x14 } } })); // absent, a key
-    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, { { 0x9A, 0x14 } } })); // not retired
-    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, { { 0x81, 0x14 } } }));
-    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, std::vector<CardSlot>(21, { 0x82, 0 }) }));
-    CHECK(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, std::vector<CardSlot>(20, { 0x95, 0 }) }));
-    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 02 00"))); // present 2
-    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 00 01 8314"))); // absent with a key
-    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 9614"))); // slot 0x96
-    Bytes many = hex("1680 0000 02000000 00 00000000 01 15");
-    for (int i = 0; i < 21; ++i)
-        many.insert(many.end(), { 0x82, 0x14 });
+          == hex("1680 0000 02000000 00 00000000 00 00 ffff ffff 00 02 00"));
+    auto withSlots = [&](std::vector<CardSlot> s) {
+        CardInfoReply r = full;
+        r.cardSlots = std::move(s);
+        return r;
+    };
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ false, true, -1, -1, 0, KeyDefault::No, {} }));
+    CHECK_FALSE(encodeReply(
+            buffer(), Op::CardInfo, 2,
+            CardInfoReply{ true, false, -1, -1, 0, KeyDefault::No, { { 0x83, 0x14, 0 } } })); // absent, a slot
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, true, -2, 3, 0, KeyDefault::No, {} }));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, true, 5, -2, 0, KeyDefault::No, {} }));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, true, 5, 3, 0, KeyDefault{ 3 }, {} }));
+    for (const int slot : { 0x9B, 0x9F, 0x81, 0x96, 0x80 })
+        CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots({ { static_cast<uint8_t>(slot), 0, 0 } })));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots({ { 0x83, 0x14, 4 } }))); // an unknown user
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots({ { 0x83, 0x14, 1 }, { 0x83, 0x14, 1 } }))); // twice
+    std::vector<CardSlot> every{ { 0x9A, 0, 0 }, { 0x9C, 0, 0 }, { 0x9D, 0, 0 }, { 0x9E, 0, 0 } };
+    for (unsigned slot = 0x82; slot <= 0x95; ++slot)
+        every.push_back({ static_cast<uint8_t>(slot), 0x14, 3 });
+    CHECK(every.size() == kMaxCardSlots);
+    CHECK(encodeReply(buffer(), Op::CardInfo, 2, withSlots(every)));
+    every.push_back({ 0x82, 0, 0 });
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots(every)));
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 02 00 ffff ffff 00 02 00"))); // reader 2
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 00 01 ffff ffff 00 02 00"))); // a card, no reader
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 00 ffff ffff 00 02 01 831400"))); // absent, a slot
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 feff ffff 00 02 00"))); // tries -2
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 03 00"))); // default 3
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 01 9b0300"))); // 9B
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 01 831404"))); // used-by 4
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 02 831400 831400")));
+    Bytes many = hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 19");
+    for (int i = 0; i < 25; ++i)
+        many.insert(many.end(), { static_cast<uint8_t>(0x82 + i % 20), 0x14, 0x00 });
     CHECK_FALSE(decodeReply(many));
 
     // Status ends with tpm u8 after sso.
@@ -1107,4 +1145,93 @@ TEST_CASE("ConfirmCustody and RecoveryChoice prompts and their answers")
     CHECK_FALSE(decodeAnswer(over));
     // Unlock still takes no empty answer.
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 5, UnlockAnswer{ false, {} }));
+}
+
+TEST_CASE("CardPin and CardGenerate: bytes, round trips, bounds")
+{
+    // 23 CardPin: action u8, 1..3; no reply fields.
+    CHECK(encoded(encodeRequest(buffer(), 3, CardPinRequest{ CardAction::ChangePuk })) == hex("1700 0000 03000000 02"));
+    for (const CardAction a : { CardAction::ChangePin, CardAction::ChangePuk, CardAction::UnblockPin })
+        CHECK(std::get<CardPinRequest>(roundTrip(CardPinRequest{ a })).action == a);
+    CHECK_FALSE(encodeRequest(buffer(), 3, CardPinRequest{ CardAction::Generate })); // the prompt's only
+    CHECK_FALSE(encodeRequest(buffer(), 3, CardPinRequest{ CardAction{ 0 } }));
+    for (const char *bad :
+         { "1700 0000 03000000 00", "1700 0000 03000000 04", "1700 0000 03000000", "1700 0000 03000000 0101" })
+        CHECK(decodeRequest(hex(bad)).error().code == Errc::Malformed);
+    CHECK(encoded(encodeReply(buffer(), Op::CardPin, 3, EmptyReply{})) == hex("1780 0000 03000000 00 00000000"));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardPin, 3, CardInfoReply{}));
+    // A refusal with the tries left (PinRefused 11, detail 4).
+    CHECK(encoded(encodeError(buffer(), Op::CardPin, 3, { Errc::PinRefused, 4 }))
+          == hex("1780 0000 03000000 0b 04000000"));
+
+    // 24 CardGenerate: slot u8, any (the core refuses all but the retired slots); the reply is the 97-byte point.
+    CHECK(encoded(encodeRequest(buffer(), 4, CardGenerateRequest{ 0x84 })) == hex("1800 0000 04000000 84"));
+    CHECK(std::get<CardGenerateRequest>(roundTrip(CardGenerateRequest{ 0x9A })).slot == 0x9A);
+    CHECK(decodeRequest(hex("1800 0000 04000000")).error().code == Errc::Malformed);
+    CHECK(decodeRequest(hex("1800 0000 04000000 8400")).error().code == Errc::Malformed);
+    CardGenerateReply made;
+    made.point.fill(0x33);
+    made.point[0] = 0x04;
+    const Bytes point = encoded(encodeReply(buffer(), Op::CardGenerate, 4, made));
+    CHECK(point.size() == kHeaderSize + 5 + kP384Point);
+    CHECK(Bytes(point.begin(), point.begin() + 14) == hex("1880 0000 04000000 00 00000000 04"));
+    auto d = decodeReply(point);
+    REQUIRE(d);
+    CHECK(std::get<CardGenerateReply>(d->body).point == made.point);
+    checkTruncations(point, decodeReply);
+    Bytes longer = point;
+    longer.push_back(0);
+    CHECK_FALSE(decodeReply(longer));
+    Bytes compressed = point;
+    compressed[kHeaderSize + 5] = 0x02;
+    CHECK_FALSE(decodeReply(compressed));
+    made.point[0] = 0x02;
+    CHECK_FALSE(encodeReply(buffer(), Op::CardGenerate, 4, made));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardGenerate, 4, EmptyReply{}));
+}
+
+TEST_CASE("CardSecret prompt (0x020B) and its answer")
+{
+    // exe str16, action u8 (1..4), what u8 (1..5), tries i16, slot u8, alg u8.
+    const CardSecretPrompt pin{ "/m", CardAction::ChangePin, CardSecret::Pin, 5, 0, 0 };
+    const Bytes p = encoded(encodePrompt(buffer(), 6, pin));
+    CHECK(p == hex("0b02 0000 06000000 0200 2f6d 01 01 0500 00 00"));
+    auto d = decodePrompt(p);
+    REQUIRE(d);
+    const auto &c = std::get<CardSecretPrompt>(d->prompt);
+    CHECK(c.exe == "/m");
+    CHECK(c.action == CardAction::ChangePin);
+    CHECK(c.what == CardSecret::Pin);
+    CHECK(c.tries == 5);
+    checkTruncations(p, decodePrompt);
+    CHECK(encoded(encodePrompt(buffer(), 6, d->prompt)) == p);
+    const CardSecretPrompt key{ "/m", CardAction::Generate, CardSecret::ManagementKey, -1, 0x84, 0x03 };
+    const Bytes k = encoded(encodePrompt(buffer(), 7, key));
+    CHECK(k == hex("0b02 0000 07000000 0200 2f6d 04 05 ffff 84 03"));
+    CHECK(std::get<CardSecretPrompt>(decodePrompt(k)->prompt).slot == 0x84);
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction{ 0 }, CardSecret::Pin, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction{ 5 }, CardSecret::Pin, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction::ChangePin, CardSecret{ 0 }, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction::ChangePin, CardSecret{ 6 }, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction::ChangePin, CardSecret::Pin, -2, 0, 0 }));
+    for (const char *bad :
+         { "0b02 0000 06000000 0200 2f6d 00 01 0500 00 00", "0b02 0000 06000000 0200 2f6d 05 01 0500 00 00",
+           "0b02 0000 06000000 0200 2f6d 01 00 0500 00 00", "0b02 0000 06000000 0200 2f6d 01 06 0500 00 00",
+           "0b02 0000 06000000 0200 2f6d 01 01 feff 00 00", "0b02 0000 06000000 0200 2f6d 01 01 0500 00 00 00" })
+        CHECK_FALSE(decodePrompt(hex(bad)));
+
+    // Answered as a secret: cancelled, or 1..64 bytes (a PIN, a PUK, the management key's 32..64 hex digits).
+    CHECK(takesSecret(kCardSecretPrompt));
+    const std::string hexKey(64, 'a');
+    const Bytes a = encoded(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{ false, view(hexKey) }));
+    auto answer = decodeAnswer(a);
+    REQUIRE(answer);
+    CHECK(text(std::get<UnlockAnswer>(answer->answer).pin) == hexKey);
+    CHECK(encoded(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{}))
+          == hex("0b82 0000 07000000 00 00000000 00"));
+    CHECK_FALSE(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{ false, {} })); // never empty
+    const std::string long65(65, 'a');
+    CHECK_FALSE(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{ false, view(long65) }));
+    CHECK_FALSE(encodeAnswer(buffer(), kCardSecretPrompt, 7, Consent::AllowOnce));
+    CHECK_FALSE(decodeAnswer(hex("0b82 0000 07000000 00 00000000 01 00")));
 }

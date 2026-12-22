@@ -21,8 +21,8 @@ add_dependencies(bsecret-test-identity bsecret-peer-helper)
 bsecret_test(bsecret-test-proto ProtoTests.cpp)
 target_link_libraries(bsecret-test-proto PRIVATE bsecret_proto)
 
-bsecret_test(bsecret-test-core CardWatchTests.cpp CoreTests.cpp CustodyCoreTests.cpp ManagerCoreTests.cpp
-             SshCoreTests.cpp SsoCoreTests.cpp)
+bsecret_test(bsecret-test-core CardCoreTests.cpp CardWatchTests.cpp CoreTests.cpp CustodyCoreTests.cpp
+             ManagerCoreTests.cpp SshCoreTests.cpp SsoCoreTests.cpp)
 target_link_libraries(bsecret-test-core PRIVATE bsecret_core PkgConfig::sodium OpenSSL::Crypto)
 if(BSECRET_HAVE_TPM)
     # The TPM custody through CustodySet, against a fresh swtpm (skipped without swtpm).

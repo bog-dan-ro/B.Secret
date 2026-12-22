@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -187,7 +188,17 @@ bool protoSeeds(const std::string &dir)
                                                  { kCustodyRecovery, 0, 0, {} } } }));
     ok &= add(encodeReply(buf, Op::CustodySet, 1, EmptyReply{}));
     ok &= add(encodeRequest(buf, 1, CardInfoRequest{}));
-    ok &= add(encodeReply(buf, Op::CardInfo, 1, CardInfoReply{ true, { { 0x82, 0x14 }, { 0x83, 0x11 } } }));
+    ok &= add(encodeReply(
+            buf, Op::CardInfo, 1,
+            CardInfoReply{
+                    true,
+                    true,
+                    5,
+                    3,
+                    0x03,
+                    KeyDefault::Unknown,
+                    { { 0x9A, 0x14, kUsedBySsh }, { 0x82, 0x11, 0 }, { 0x83, 0x14, kUsedByVault }, { 0x84, 0, 0 } } }));
+    ok &= add(encodeReply(buf, Op::CardInfo, 1, CardInfoReply{}));
     ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ true, { { 4, 0, {} } }, false, true }));
     ok &= add(encodePrompt(buf, 13,
                            ConfirmCustodyPrompt{ "/usr/bin/bsecret-manager",
@@ -200,6 +211,22 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodeAnswer(buf, kRecoveryChoicePrompt, 14, UnlockAnswer{ false, {} }));
     ok &= add(encodeAnswer(buf, kRecoveryChoicePrompt, 14,
                            UnlockAnswer{ false, view("ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ") }));
+    // The card (handoff 10, stage 3): CardPin, CardGenerate and its point, CardSecret and its answer.
+    ok &= add(encodeRequest(buf, 1, CardPinRequest{ CardAction::UnblockPin }));
+    ok &= add(encodeReply(buf, Op::CardPin, 1, EmptyReply{}));
+    ok &= add(encodeError(buf, Op::CardPin, 1, { Errc::PinRefused, 4 }));
+    ok &= add(encodeRequest(buf, 1, CardGenerateRequest{ 0x84 }));
+    CardGenerateReply generated;
+    generated.point.fill(0x5a);
+    generated.point[0] = 0x04;
+    ok &= add(encodeReply(buf, Op::CardGenerate, 1, generated));
+    ok &= add(encodePrompt(
+            buf, 15, CardSecretPrompt{ "/usr/bin/bsecret-manager", CardAction::ChangePin, CardSecret::Pin, 5, 0, 0 }));
+    ok &= add(encodePrompt(buf, 16,
+                           CardSecretPrompt{ "/usr/bin/bsecret-manager", CardAction::Generate,
+                                             CardSecret::ManagementKey, -1, 0x84, 0x03 }));
+    ok &= add(encodeAnswer(buf, kCardSecretPrompt, 16,
+                           UnlockAnswer{ false, view("010203040506070801020304050607080102030405060708") }));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;
@@ -296,20 +323,29 @@ bool sshSeeds(const std::string &dir)
 }
 
 // The "< hex" lines of a transcript, framed as FuzzPiv.cpp reads them.
+// One seed per recorded session in the transcript's directory (tests/apdu/): its answers in order.
 bool pivSeed(const std::string &dir, const std::string &transcript)
 {
-    std::ifstream in(transcript);
-    Bytes out;
-    for (std::string line; std::getline(in, line);) {
-        if (!line.starts_with("< "))
+    bool any = false;
+    for (const auto &file : std::filesystem::directory_iterator(std::filesystem::path(transcript).parent_path())) {
+        if (file.path().extension() != ".txt")
             continue;
-        const std::string hex = line.substr(2);
-        out.push_back(static_cast<uint8_t>(hex.size() / 2 >> 8));
-        out.push_back(static_cast<uint8_t>(hex.size() / 2));
-        for (size_t i = 0; i + 1 < hex.size(); i += 2)
-            out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        std::ifstream in(file.path());
+        Bytes out;
+        for (std::string line; std::getline(in, line);) {
+            if (!line.starts_with("<"))
+                continue;
+            const std::string hex = line.size() > 2 ? line.substr(2) : std::string();
+            out.push_back(static_cast<uint8_t>(hex.size() / 2 >> 8));
+            out.push_back(static_cast<uint8_t>(hex.size() / 2));
+            for (size_t i = 0; i + 1 < hex.size(); i += 2)
+                out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        }
+        if (out.empty() || !save(dir + "/" + file.path().stem().string(), out))
+            return false;
+        any = true;
     }
-    return !out.empty() && save(dir + "/roundtrip", out);
+    return any;
 }
 
 } // namespace

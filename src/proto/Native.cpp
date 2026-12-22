@@ -159,6 +159,17 @@ void body(SpanWriter &out, const CustodySetRequest &r)
     }
 }
 void body(SpanWriter &, const CardInfoRequest &) { }
+void body(SpanWriter &out, const CardPinRequest &r)
+{
+    const auto action = static_cast<uint8_t>(r.action);
+    if (action < 1 || action > kLastCardPinAction)
+        return out.fail();
+    out.u8(action);
+}
+void body(SpanWriter &out, const CardGenerateRequest &r)
+{
+    out.u8(r.slot);
+}
 void body(SpanWriter &out, const ManagerListRequest &r)
 {
     out.u32(r.from);
@@ -362,6 +373,14 @@ Result<Request> readRequest(Op op, Reader &in)
     }
     case Op::CardInfo:
         return CardInfoRequest{};
+    case Op::CardPin: {
+        const uint8_t action = in.u8();
+        if (action < 1 || action > kLastCardPinAction)
+            in.fail();
+        return CardPinRequest{ static_cast<CardAction>(action) };
+    }
+    case Op::CardGenerate:
+        return CardGenerateRequest{ in.u8() };
     case Op::ManagerList:
         return ManagerListRequest{ in.u32() };
     case Op::ManagerGet:
@@ -415,6 +434,26 @@ Result<Request> readRequest(Op op, Reader &in)
     }
     }
     return fail(Errc::Unsupported);
+}
+
+// A CardInfo reply as it can be: tries -1 (unknown) or more, the default flag known, each slot once and one the card can
+// have (9A, 9C, 9D, 9E, a retired one), known users only; no card without a reader, no slot without a card.
+bool validCardInfo(const CardInfoReply &r)
+{
+    if ((r.present && !r.reader) || r.pinTries < -1 || r.pukTries < -1
+        || static_cast<uint8_t>(r.keyDefault) > static_cast<uint8_t>(KeyDefault::Unknown)
+        || r.cardSlots.size() > kMaxCardSlots || (!r.present && !r.cardSlots.empty()))
+        return false;
+    for (size_t i = 0; i < r.cardSlots.size(); ++i) {
+        const CardSlot &c = r.cardSlots[i];
+        if (!cardInfoSlot(c.slot) || (c.usedBy & ~(kUsedByVault | kUsedBySsh)))
+            return false;
+        for (size_t j = 0; j < i; ++j) {
+            if (r.cardSlots[j].slot == c.slot)
+                return false;
+        }
+    }
+    return true;
 }
 
 void itemInfo(SpanWriter &out, const ItemInfo &i)
@@ -507,6 +546,8 @@ bool answers(Op op, const ReplyBody &body)
         return std::holds_alternative<ManagerChangeReply>(body);
     case Op::CardInfo:
         return std::holds_alternative<CardInfoReply>(body);
+    case Op::CardGenerate:
+        return std::holds_alternative<CardGenerateReply>(body);
     case Op::Delete:
     case Op::Lock:
     case Op::Enrol:
@@ -514,6 +555,7 @@ bool answers(Op op, const ReplyBody &body)
     case Op::Unlock:
     case Op::Sso:
     case Op::CustodySet:
+    case Op::CardPin:
         return std::holds_alternative<EmptyReply>(body);
     }
     return false;
@@ -583,16 +625,25 @@ void replyBody(SpanWriter &out, const ReplyBody &body)
                        },
                        [&](const ManagerChangeReply &r) { out.u16(r.changed); },
                        [&](const CardInfoReply &r) {
-                           if (r.keys.size() > kMaxCardSlots || (!r.present && !r.keys.empty()))
+                           if (!validCardInfo(r))
                                return out.fail();
+                           out.u8(r.reader ? 1 : 0);
                            out.u8(r.present ? 1 : 0);
-                           out.u8(static_cast<uint8_t>(r.keys.size()));
-                           for (const CardSlot &c : r.keys) {
-                               if (c.slot < kFirstCardSlot || c.slot > kLastCardSlot)
-                                   return out.fail();
+                           out.u16(static_cast<uint16_t>(r.pinTries));
+                           out.u16(static_cast<uint16_t>(r.pukTries));
+                           out.u8(r.keyAlg);
+                           out.u8(static_cast<uint8_t>(r.keyDefault));
+                           out.u8(static_cast<uint8_t>(r.cardSlots.size()));
+                           for (const CardSlot &c : r.cardSlots) {
                                out.u8(c.slot);
                                out.u8(c.alg);
+                               out.u8(c.usedBy);
                            }
+                       },
+                       [&](const CardGenerateReply &r) {
+                           if (r.point[0] != 0x04)
+                               return out.fail();
+                           out.bytes(r.point);
                        },
                },
                body);
@@ -694,17 +745,33 @@ ReplyBody readReplyBody(Op op, Reader &in)
         return ManagerChangeReply{ in.u16() };
     case Op::CardInfo: {
         CardInfoReply r;
+        const uint8_t reader = in.u8();
         const uint8_t present = in.u8();
+        r.reader = reader == 1;
         r.present = present == 1;
+        r.pinTries = static_cast<int16_t>(in.u16());
+        r.pukTries = static_cast<int16_t>(in.u16());
+        r.keyAlg = in.u8();
+        r.keyDefault = static_cast<KeyDefault>(in.u8());
         const uint8_t count = in.u8();
-        if (present > 1 || count > kMaxCardSlots || (present == 0 && count != 0))
+        if (reader > 1 || present > 1 || count > kMaxCardSlots)
             in.fail();
         for (uint8_t i = 0; i < count && in.ok(); ++i) {
-            CardSlot c{ in.u8(), in.u8() };
-            if (c.slot < kFirstCardSlot || c.slot > kLastCardSlot)
-                in.fail();
-            r.keys.push_back(c);
+            const uint8_t slot = in.u8();
+            const uint8_t alg = in.u8();
+            r.cardSlots.push_back({ slot, alg, in.u8() });
         }
+        if (!validCardInfo(r))
+            in.fail();
+        return r;
+    }
+    case Op::CardGenerate: {
+        CardGenerateReply r;
+        const ByteView point = in.bytes(kP384Point);
+        if (point.size() == kP384Point)
+            std::ranges::copy(point, r.point.begin());
+        if (r.point[0] != 0x04)
+            in.fail();
         return r;
     }
     case Op::Delete:
@@ -714,6 +781,7 @@ ReplyBody readReplyBody(Op op, Reader &in)
     case Op::Unlock:
     case Op::Sso:
     case Op::CustodySet:
+    case Op::CardPin:
         return EmptyReply{};
     }
     in.fail();
@@ -722,13 +790,17 @@ ReplyBody readReplyBody(Op op, Reader &in)
 
 bool knownOp(uint16_t type)
 {
-    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::CardInfo);
+    return type >= static_cast<uint16_t>(Op::Status) && type <= static_cast<uint16_t>(Op::CardGenerate);
 }
 
 } // namespace
 
 // The Request alternatives follow the Op numbering.
-static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::CardInfo));
+static_assert(std::variant_size_v<Request> == static_cast<size_t>(Op::CardGenerate));
+static_assert(
+        std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::CardPin) - 1, Request>, CardPinRequest>);
+static_assert(
+        std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::CardInfo) - 1, Request>, CardInfoRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::CustodySet) - 1, Request>,
                              CustodySetRequest>);
 static_assert(std::is_same_v<std::variant_alternative_t<static_cast<size_t>(Op::ManagerList) - 1, Request>,

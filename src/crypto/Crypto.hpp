@@ -79,6 +79,12 @@ enum class Curve { P256, P384, P521 };
 // RSASSA-PKCS1-v1_5 with SHA-256 (or SHA-512); n (>= 2048 bits) and e big-endian unsigned.
 [[nodiscard]] bool rsaVerify(ByteView n, ByteView e, bool sha512, ByteView message, ByteView signature);
 
+// One block in ECB, no padding (Block.cpp): the PIV management key's challenge-response. 3DES-EDE3 takes a 24-byte
+// key and 8-byte blocks, AES a 16-, 24- or 32-byte key and 16-byte blocks. False for any other size.
+enum class BlockCipher { TripleDes, Aes };
+size_t blockSize(BlockCipher cipher);
+[[nodiscard]] bool blockCipher(BlockCipher cipher, bool encrypt, ByteView key, ByteView in, std::span<uint8_t> out);
+
 // An uncompressed P-384 point (04 || x || y) that is on the curve and not the identity.
 [[nodiscard]] bool p384Valid(std::span<const uint8_t, kP384PointSize> point);
 // ECDH with a fresh P-384 key pair whose private half is gone when this returns: writes its public

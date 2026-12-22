@@ -2,7 +2,7 @@
 // The vault's custodies in the core (handoff 10, stage 2, docs/manager.md): CustodySet behind the manager's gate and
 // grant, always confirmed in B.QS; additions and a new order with the master kept; anything removed or changed makes a
 // new master (decision 5) — an old copy of the file and the removed secret open that copy, never the new file; a kept
-// recovery key retyped or new; a cancel at any step writes nothing. And CardInfo, read without a PIN.
+// recovery key retyped or new; a cancel at any step writes nothing. (CardInfo: CardCoreTests.cpp.)
 #include "CoreRig.hpp"
 #include "FakeCard.hpp"
 
@@ -362,34 +362,9 @@ TEST_CASE("Lists that cannot be: refused before any prompt, nothing written")
     CHECK_FALSE(encodeRequest(out, 1, CustodySetRequest{}));
 }
 
-TEST_CASE("CardInfo: behind the gate only, before any vault and while locked; GET METADATA, no PIN")
+TEST_CASE("Status says whether a TPM custody can be made: this rig has none")
 {
-    FakeCard card;
-    card.others = { { 0x83, 0x11 }, { 0x84, 0x14 } };
-    Rig rig(false, &card); // no vault
-    CHECK(rig.callError(CardInfoRequest{}) == Errc::Policy); // a program
-    CHECK(card.opens == 0);
-    rig.bqs->launched(kInode, std::string(kManagerExe));
-    const auto r = rig.call(CardInfoRequest{}, kManager);
-    REQUIRE_FALSE(r.status);
-    const auto &info = std::get<CardInfoReply>(r.body);
-    CHECK(info.present);
-    REQUIRE(info.keys.size() == 3);
-    CHECK((info.keys[0].slot == 0x82 && info.keys[0].alg == 0x14));
-    CHECK((info.keys[1].slot == 0x83 && info.keys[1].alg == 0x11));
-    CHECK((info.keys[2].slot == 0x84 && info.keys[2].alg == 0x14));
-    CHECK(card.verifies == 0);
-    CHECK(card.resets == 0);
-    CHECK(card.tries == FakeCard::kMaxTries);
-    CHECK(prompts(rig.bqs->seen()).empty()); // no unlock, no grant
-
-    card.present = false;
-    const auto absent = rig.call(CardInfoRequest{}, kManager);
-    REQUIRE_FALSE(absent.status);
-    CHECK_FALSE(std::get<CardInfoReply>(absent.body).present);
-    CHECK(std::get<CardInfoReply>(absent.body).keys.empty());
-
-    // Status says whether a TPM custody can be made: this rig has no TPM.
+    Rig rig(false);
     CHECK_FALSE(std::get<StatusReply>(rig.call(StatusRequest{}).body).tpm);
 }
 

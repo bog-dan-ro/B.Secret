@@ -55,7 +55,9 @@ caller's own entries only.
 | 19 ManagerPut | `id` (all zero: a new entry), `mask u8` (1 owner, 2 collection, 4 label, 8 attributes, 16 value; a new entry all five, a change at least one, no other bit), then only the fields the mask names, in this order: owner `str8` (1…255), collection `str8`, label `str16`, `attributes`, content type `str8` + value `blob32` (≤ 60 KiB) | `id`, as `Store` |
 | 20 ManagerChange | action `u8` (1 delete, 2 un-mark "always", 3 move to a collection), collection `str8` (only for 3), `u16` count (1…1024) × `id` | `u16` entries changed |
 | 21 CustodySet | `u8` count (1…16) × item: type `u16` — 0: keep the vault's recipient at `index u8` (0…15); 2, 3, 4, 5: a new custody as in `Enrol` (for a card: slot `u8`, label `str8` ≤ 64) | — |
-| 22 CardInfo | — | `present u8` (0/1: a PIV card answered), `u8` count (≤ 20; 0 unless present) × (slot `u8` (0x82…0x95), algorithm `u8` as GET METADATA reports it: 0x14 P-384) — the retired slots that hold a key |
+| 22 CardInfo | — | `reader u8` (0/1: a card reader is there), `present u8` (0/1: a PIV card answered; only with a reader), PIN tries `i16`, PUK tries `i16` (−1: the card does not say), management key algorithm `u8` (0x03 3DES, 0x08/0x0A/0x0C AES-128/192/256; 0 unknown), default `u8` (0 changed, 1 the factory key, 2 the card does not say), `u8` count (≤ 24; 0 unless present) × (slot `u8` (9A, 9C, 9D, 9E, 0x82…0x95, each once), algorithm `u8` as GET METADATA reports it (0: empty; 0x14 P-384), used by `u8` (bit 0 a custody of the vault, bit 1 the SSH agent)) — every slot the card has |
+| 23 CardPin | action `u8` (1 change the PIN, 2 change the PUK, 3 unblock the PIN with the PUK) | — |
+| 24 CardGenerate | slot `u8` (any; the core takes only an empty retired one no custody uses) | the new key's public point, 97 bytes (04 ‖ x ‖ y) |
 
 - A reply that would exceed 64 KiB (a `Search` matching many entries) fails with `TooLarge`; search
   narrower.
@@ -111,7 +113,20 @@ not hold a P-384 key (detail: the slot's algorithm byte, e.g. 0x11 for P-256). B
   reader, a TPM to make without one: `Unsupported`), checked before any prompt. A no or a cancel at any step answers
   `Policy` and writes nothing; the change is one write. The same list as the vault's asks nothing and writes nothing.
   `CardInfo` reads the card without a PIN (no try spent) and needs no vault, so it passes the gate only, not the unlock
-  or the grant; no card, no reader or a card that is not PIV answers `present` 0.
+  or the grant; no reader answers `reader` 0, no card or a card that is not PIV `present` 0. The tries come from
+  empty VERIFYs (63Cx) — the PUK's from GET METADATA 81 where its tag 06 holds the count left (YubiKey), else from
+  an empty VERIFY of the PUK (PivApplet 0.9.0, whose tag 06 is the total). A slot the card does not have (6A86) is
+  not listed. Used by: the vault's card custodies (while locked, as the file's plaintext says), and 9A for the SSH
+  agent while it is on and 9A holds a P-384 key.
+- `CardPin` and `CardGenerate` are the manager's card operations ([manager.md](manager.md), "The smart card"), behind
+  the gate only like `CardInfo` (the setup generates a key before a vault exists); B.QS's `CardSecret` prompts, in which
+  the values are typed, are their confirmation. `CardPin` asks for the current PIN (or the PUK, with its tries), then
+  the new PIN (or PUK), and only then uses the card: the tries must still be those shown (else `Policy`), one CHANGE
+  REFERENCE DATA or RESET RETRY COUNTER, never retried, then a card reset. A wrong value is `PinRefused` with the tries
+  left as detail, a blocked counter `PinBlocked` (before any prompt when it is already). `CardGenerate` refuses with
+  `Policy`, before any prompt, a slot that is not retired (9A, 9C, 9D, 9E…), one a custody of the vault uses, and one
+  that holds a key; then B.QS asks for the management key (hexadecimal digits: 48 for 3DES, 32/48/64 for AES), a wrong
+  one is `AuthFailed`, an ill-typed one `Malformed`. A cancel is `Policy`; nothing has reached the card.
 - `Sso` turns single sign-on on (after B.QS's `ConfirmSso` prompt; a no answers `Policy`) or off (no prompt)
   ([sso.md](sso.md)). It writes the vault, so a locked vault is unlocked first.
 
@@ -135,7 +150,7 @@ is the process's comm, which it chooses itself. Only `Ask` uses them.
 
 The pidfd inode names the client process for the boot (pidfs, 64-bit): it is what B.QS's launch records are
 keyed by. The single sign-on check is made by the broker at each `Get` (native) and `GetSecret(s)` (Secret
-Service), and at each manager operation (17–22, whose gate it is: [manager.md](manager.md)), not at connect; every
+Service), and at each manager operation (17–24, whose gate it is: [manager.md](manager.md)), not at connect; every
 other request carries "not checked" ([sso.md](sso.md)). Both are as good as
 the rest of the broker's word.
 
@@ -156,10 +171,9 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | `0x0208` Launch | pidfd inode `u64` | the program B.QS started for that process from a system entry, `str16` (≤ 4096; empty: none). Nothing is drawn ([sso.md](sso.md)) |
 | `0x0209` ConfirmSso | exe `str16` | `u8` as Consent, up to 2: 0 = no (single sign-on stays off), else yes |
 | `0x020A` ManagerAccess | exe `str16` (the manager) | `u8` as Consent, up to 2: 0 = no, else yes — for this manager process until the vault locks ([manager.md](manager.md)) |
+| `0x020B` CardSecret | exe `str16` (the manager), action `u8` (1 change the PIN, 2 change the PUK, 3 unblock the PIN, 4 generate a key), what `u8` (1 the PIN, 2 a new PIN, 3 the PUK, 4 a new PUK, 5 the management key), tries `i16` (the current PIN's or PUK's tries left; −1 otherwise), slot `u8` (for 4: the retired slot; else 0), algorithm `u8` (for the management key: 0x03, 0x08, 0x0A, 0x0C; else 0) | as Unlock: cancelled, or 1 followed by the value (`u8` length 1…64 ‖ bytes): a PIN or PUK as typed, the management key as hexadecimal digits. B.QS asks for a new PIN or PUK twice and sends it once. One value per prompt: an operation's current value and its new one come in two prompts, the first one naming the operation |
 | `0x020C` ConfirmCustody | exe `str16` (the manager), rotate `u8` (0/1: something is removed, so a new master), `u8` count (1…32) × (change `u8`: 1 kept, 2 added, 3 removed; custody `u16`; label `str8` (a card's)) — the custodies after the change in their order, then the removed ones | `u8` as Consent, up to 2: 0 = no (nothing changes), else yes |
 | `0x020D` RecoveryChoice | again `u8` (0/1: the key typed last was not it) | as Unlock, with 0…64 bytes: cancelled, or 1 followed by `u8` length ‖ bytes — empty: a new key (the core then generates it and shows it with `ShowSecret`); else the recovery key retyped, which the core checks against the vault's recovery recipient (wrong: asked again) |
-
-`0x020B` is reserved for the card's prompt (handoff 10, stage 3).
 
 B.QS draws `Ask` apart from B.Secret's own prompts: the requester and its starter above the program's
 text, and never the session's mark (handoff 05, A8). B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the

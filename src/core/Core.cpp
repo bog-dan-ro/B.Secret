@@ -238,10 +238,15 @@ Result<ByteView> Core::run(const proto::Peer &peer, const proto::Header &h, cons
     }
     if (const auto *e = std::get_if<proto::EnrolRequest>(&request))
         return enrol(peer, h, *e);
-    if (std::holds_alternative<proto::CardInfoRequest>(request)) // the manager's, before any vault
+    // The card's: the manager's, behind the gate only, before any vault (Card.cpp).
+    if (std::holds_alternative<proto::CardInfoRequest>(request))
         return isManager(peer) ? cardInfo(h) : fail(Errc::Policy);
+    if (const auto *c = std::get_if<proto::CardPinRequest>(&request))
+        return isManager(peer) ? cardPin(peer, h, *c) : fail(Errc::Policy);
+    if (const auto *g = std::get_if<proto::CardGenerateRequest>(&request))
+        return isManager(peer) ? cardGenerate(peer, h, *g) : fail(Errc::Policy);
     const auto op = static_cast<proto::Op>(h.type);
-    const bool managerOp = proto::managerOp(op); // CardInfo, the gate only, is answered above
+    const bool managerOp = proto::managerOp(op); // the card's, the gate only, are answered above
     if (managerOp && !isManager(peer)) // before the unlock: nobody else makes the user unlock for nothing
         return fail(Errc::Policy);
     if (auto unlocked = unlock(); !unlocked)

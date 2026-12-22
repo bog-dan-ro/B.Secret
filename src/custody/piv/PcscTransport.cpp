@@ -20,6 +20,10 @@ Result<void> PcscTransport::open()
     char readers[2048];
     DWORD length = sizeof readers;
     rv = SCardListReaders(m_context, nullptr, readers, &length);
+    if (rv == SCARD_E_NO_READERS_AVAILABLE) {
+        close(false);
+        return fail(Errc::NotFound); // no reader at all
+    }
     if (rv != SCARD_S_SUCCESS || length > sizeof readers || length == 0)
         return failWith(rv);
     readers[sizeof readers - 1] = 0;
@@ -28,8 +32,10 @@ Result<void> PcscTransport::open()
         if (m_readerName.empty() || std::strstr(r, m_readerName.c_str()))
             reader = r;
     }
-    if (!reader)
-        return failWith(SCARD_E_UNKNOWN_READER);
+    if (!reader) {
+        close(false);
+        return fail(Errc::NotFound, SCARD_E_UNKNOWN_READER); // not the reader this transport is for
+    }
     m_reader = reader;
 
     DWORD protocol = 0;

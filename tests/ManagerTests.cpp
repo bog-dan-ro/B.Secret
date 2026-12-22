@@ -3,6 +3,7 @@
 // $XDG_RUNTIME_DIR/bsecret/socket serving the native protocol from a small vault in memory. Offscreen; the window's
 // modal questions are answered by the tests' hooks. Renders land in the build tree (manager-*.png) for review.
 #define DOCTEST_CONFIG_IMPLEMENT
+#include "manager/Card.hpp"
 #include "manager/Connection.hpp"
 #include "manager/Custodies.hpp"
 #include "manager/EntryDialog.hpp"
@@ -23,6 +24,7 @@
 #include <QMimeData>
 #include <QPushButton>
 #include <QTreeView>
+#include <QTreeWidget>
 
 #include <atomic>
 #include <cstring>
@@ -79,10 +81,12 @@ struct Received
     std::string owner, collection, label, contentType, value;
     std::vector<SecretId> ids;
     std::vector<FakeCustody> custodies; // Enrol, CustodySet: what was asked for (type 0: keep, slot = the index)
+    CardAction cardAction{}; // CardPin
+    uint8_t slot = 0; // CardGenerate
 };
 
 // The native protocol from a vault in memory: Status, Lock, Sso, the four manager operations, Enrol, CustodySet and
-// CardInfo.
+// the card's CardInfo, CardPin and CardGenerate.
 class FakeBroker
 {
 public:
@@ -118,8 +122,12 @@ public:
     bool sso = false;
     bool refuseList = false; // the gate or the user said no
     bool tpm = false;
+    bool cardReader = true;
     bool cardPresent = true;
-    std::vector<CardSlot> cardKeys{ { 0x83, 0x14 } };
+    int16_t pinTries = 5, pukTries = 3;
+    KeyDefault keyDefault = KeyDefault::Unknown;
+    std::vector<CardSlot> cardSlots{ { 0x83, 0x14 } };
+    std::optional<Error> cardError; // what CardPin and CardGenerate answer, if set
     std::vector<FakeCustody> custodies{ { kCustodyPiv, 0x83, "work card" }, { kCustodyRecovery, 0, {} } };
     std::vector<FakeEntry> entries;
     std::vector<Received> received;
@@ -204,7 +212,29 @@ private:
         if (std::holds_alternative<CardInfoRequest>(request)) {
             received.push_back(r);
             return encodeReply(out, op, h.id,
-                               CardInfoReply{ cardPresent, cardPresent ? cardKeys : std::vector<CardSlot>{} });
+                               CardInfoReply{ cardReader, cardPresent, pinTries, pukTries, 0x03, keyDefault,
+                                              cardPresent ? cardSlots : std::vector<CardSlot>{} });
+        }
+        if (const auto *c = std::get_if<CardPinRequest>(&request)) {
+            r.cardAction = c->action;
+            received.push_back(r);
+            if (cardError)
+                return encodeError(out, op, h.id, *cardError);
+            return encodeReply(out, op, h.id, EmptyReply{});
+        }
+        if (const auto *g = std::get_if<CardGenerateRequest>(&request)) {
+            r.slot = g->slot;
+            received.push_back(r);
+            if (cardError)
+                return encodeError(out, op, h.id, *cardError);
+            for (CardSlot &c : cardSlots) {
+                if (c.slot == g->slot)
+                    c.alg = 0x14;
+            }
+            CardGenerateReply made;
+            made.point.fill(0x42);
+            made.point[0] = 0x04;
+            return encodeReply(out, op, h.id, made);
         }
         if (const auto *e = std::get_if<EnrolRequest>(&request)) {
             for (const WantedRecipient &w : e->recipients)
@@ -627,7 +657,7 @@ TEST_CASE("No vault: the setup page offers the card's P-384 slots, the TPM, a pa
     FakeBroker broker;
     broker.noVault = true;
     broker.tpm = true;
-    broker.cardKeys = { { 0x82, 0x14 }, { 0x83, 0x11 }, { 0x84, 0x14 } };
+    broker.cardSlots = { { 0x9A, 0x14, kUsedBySsh }, { 0x82, 0x14 }, { 0x83, 0x11 }, { 0x84, 0x14 }, { 0x85, 0 } };
     Window win;
     REQUIRE(win.w.start());
     REQUIRE(waitFor([&] { return win.w.showsSetup() && win.w.setupPage()->cardBoxes().size() == 3; }));
@@ -644,8 +674,15 @@ TEST_CASE("No vault: the setup page offers the card's P-384 slots, the TPM, a pa
     CHECK_FALSE(page->passphraseBox()->isChecked());
     CHECK(broker.got(Op::CardInfo).size() == 1);
     // The label for slot 82, and a passphrase too.
-    auto edits = page->findChildren<QLineEdit *>();
-    QLineEdit *label = *std::ranges::find_if(edits, [](QLineEdit *e) { return e->isEnabled() && e->isVisible(); });
+    // Waited for: a widget added to a shown layout is shown by a queued event (the blade's run looked before it).
+    QLineEdit *label = nullptr;
+    REQUIRE(waitFor([&] {
+        for (QLineEdit *e : page->findChildren<QLineEdit *>()) {
+            if (e->isEnabled() && e->isVisible())
+                label = e;
+        }
+        return label != nullptr;
+    }));
     label->setText(QStringLiteral("work"));
     page->passphraseBox()->setChecked(true);
     win.render("setup");
@@ -688,7 +725,7 @@ TEST_CASE("Custodies: the dialog is handed the vault's list and the machine; its
 {
     FakeBroker broker;
     fill(broker);
-    broker.cardKeys = { { 0x83, 0x14 }, { 0x84, 0x14 } };
+    broker.cardSlots = { { 0x83, 0x14 }, { 0x84, 0x14 } };
     Window win;
     REQUIRE(win.w.start());
     REQUIRE(waitFor([&] { return win.w.model()->rowCount() == 4; }));
@@ -705,7 +742,7 @@ TEST_CASE("Custodies: the dialog is handed the vault's list and the machine; its
     CHECK(win.shownCustodies.size() == 2);
     CHECK(win.shownCustodies[0].label == QStringLiteral("work card"));
     CHECK(win.shownMachine.cardRead);
-    CHECK(win.shownMachine.keys.size() == 2);
+    CHECK(win.shownMachine.p384Slots() == QList<uint8_t>{ 0x83, 0x84 });
     CHECK(broker.got(Op::CustodySet)[0].custodies
           == std::vector<FakeCustody>{ { kCustodyKeep, 1, {} }, { kCustodyPassphrase, 0, {} } });
     REQUIRE(waitFor([&] { return win.w.custodies().size() == 2 && win.w.custodies()[1].type == kCustodyPassphrase; }));
@@ -723,7 +760,7 @@ TEST_CASE("The custodies dialog: add, remove, change, move; what a change costs;
                                   { kCustodyRecovery, 0, {} } };
     Machine machine;
     machine.cardRead = machine.card = true;
-    machine.keys = { { 0x83, 0x14 }, { 0x84, 0x14 } };
+    machine.cardSlots = { { 0x83, 0x14 }, { 0x84, 0x14 } };
     CustodyDialog d(current, machine);
     CHECK_FALSE(d.changed());
     CHECK(d.note().contains(QStringLiteral("No change")));
@@ -765,6 +802,164 @@ TEST_CASE("The custodies dialog: add, remove, change, move; what a change costs;
     one.removeAt(0);
     CHECK(one.choices().size() == 1);
     CHECK(one.choices()[0].custody.type == kCustodyRecovery);
+}
+
+TEST_CASE("The card dialog: tries, the management key's warning, every slot and who uses it; its operations")
+{
+    FakeBroker broker;
+    fill(broker);
+    broker.cardSlots = { { 0x9A, 0x14, kUsedBySsh },   { 0x9C, 0x14 }, { 0x9D, 0x11 }, { 0x9E, 0 }, { 0x82, 0x11 },
+                         { 0x83, 0x14, kUsedByVault }, { 0x84, 0 } };
+    Window win;
+    REQUIRE(win.w.start());
+    REQUIRE(waitFor([&] { return win.w.model()->rowCount() == 4; }));
+    win.w.showCard();
+    CardDialog *card = win.w.cardDialog();
+    REQUIRE(card);
+    REQUIRE(waitFor([&] { return card->machine().cardRead && !card->busy(); }));
+    const QString summary = card->summary();
+    CHECK(summary.contains(QStringLiteral("a PIV card is in the reader")));
+    CHECK(summary.contains(QStringLiteral("5 tries left")));
+    CHECK(summary.contains(QStringLiteral("3 tries left")));
+    CHECK(summary.contains(QStringLiteral("3DES")));
+    CHECK(summary.contains(QStringLiteral("does not say whether its management key is still the factory default")));
+    QTreeWidget *table = card->table();
+    REQUIRE(table->topLevelItemCount() == 7);
+    const auto row = [&](int i) {
+        QStringList cells;
+        for (int c = 0; c < 4; ++c)
+            cells.append(table->topLevelItem(i)->text(c));
+        return cells.join(QLatin1Char('|'));
+    };
+    CHECK(row(0) == QStringLiteral("9A|PIV authentication|P-384|the SSH agent"));
+    CHECK(row(3) == QStringLiteral("9E|Card authentication|empty|"));
+    CHECK(row(5) == QStringLiteral("83|Retired|P-384|your vault (“work card”)"));
+    CHECK(row(6) == QStringLiteral("84|Retired|empty|"));
+    // Generation only in an empty retired slot: not 9E (empty but not retired), not 83 (the vault's).
+    for (const int slot : { 0x9A, 0x9E, 0x82, 0x83 }) {
+        card->selectSlot(static_cast<uint8_t>(slot));
+        CHECK_FALSE(card->generateButton()->isEnabled());
+    }
+    card->selectSlot(0x84);
+    CHECK(card->generateButton()->isEnabled());
+    card->show();
+    QCoreApplication::processEvents();
+    card->grab().save(QStringLiteral(BSECRET_TEST_RENDERS "/manager-card.png"));
+
+    // Change PIN: CardPin goes out (B.QS asks for the values); the card is read again, the result said.
+    const auto buttons = card->findChildren<QPushButton *>();
+    const auto button = [&](const QString &text) {
+        return *std::ranges::find_if(buttons, [&](QPushButton *b) { return b->text() == text; });
+    };
+    button(QStringLiteral("Change PIN…"))->click();
+    REQUIRE(waitFor([&] { return broker.got(Op::CardPin).size() == 1 && !card->busy(); }));
+    CHECK(broker.got(Op::CardPin)[0].cardAction == CardAction::ChangePin);
+    CHECK(card->message() == QStringLiteral("The PIN is changed."));
+    button(QStringLiteral("Change PUK…"))->click();
+    REQUIRE(waitFor([&] { return broker.got(Op::CardPin).size() == 2 && !card->busy(); }));
+    CHECK(broker.got(Op::CardPin)[1].cardAction == CardAction::ChangePuk);
+    // A wrong PIN typed in B.QS: the tries left.
+    {
+        std::lock_guard lock(broker.mutex);
+        broker.cardError = Error{ Errc::PinRefused, 4 };
+        broker.pinTries = 4;
+    }
+    button(QStringLiteral("Unblock PIN…"))->click();
+    REQUIRE(waitFor([&] { return broker.got(Op::CardPin).size() == 3 && !card->busy(); }));
+    CHECK(broker.got(Op::CardPin)[2].cardAction == CardAction::UnblockPin);
+    CHECK(card->message().contains(QStringLiteral("4 tries left")));
+    CHECK(card->summary().contains(QStringLiteral("4 tries left")));
+
+    // Generate in 84: CardGenerate{84}; read again, 84 holds a P-384 key and generation is off for it.
+    {
+        std::lock_guard lock(broker.mutex);
+        broker.cardError.reset();
+    }
+    card->selectSlot(0x84);
+    card->generateButton()->click();
+    REQUIRE(waitFor([&] { return broker.got(Op::CardGenerate).size() == 1 && !card->busy(); }));
+    CHECK(broker.got(Op::CardGenerate)[0].slot == 0x84);
+    CHECK(card->message().contains(QStringLiteral("A P-384 key is now in card slot 84")));
+    CHECK(row(6) == QStringLiteral("84|Retired|P-384|"));
+    card->selectSlot(0x84);
+    CHECK_FALSE(card->generateButton()->isEnabled());
+    // The window shows one card dialog at a time.
+    win.w.showCard();
+    CHECK(win.w.cardDialog() == card);
+
+    // A YubiKey-like card that says its key is the factory default, and one without a reader.
+    {
+        std::lock_guard lock(broker.mutex);
+        broker.keyDefault = KeyDefault::Yes;
+    }
+    card->read();
+    REQUIRE(waitFor([&] { return !card->busy(); }));
+    CHECK(card->summary().contains(QStringLiteral("still the factory default: anyone who holds the card")));
+    {
+        std::lock_guard lock(broker.mutex);
+        broker.cardReader = broker.cardPresent = false;
+    }
+    card->read();
+    REQUIRE(waitFor([&] { return !card->busy(); }));
+    CHECK(card->summary().contains(QStringLiteral("no card reader")));
+    CHECK(table->topLevelItemCount() == 0);
+}
+
+TEST_CASE("No vault and no P-384 key yet: the setup page generates one in the first empty retired slot")
+{
+    FakeBroker broker;
+    broker.noVault = true;
+    broker.cardSlots = { { 0x9A, 0x14, kUsedBySsh }, { 0x9E, 0 }, { 0x82, 0x11 }, { 0x84, 0 }, { 0x85, 0 } };
+    Window win;
+    REQUIRE(win.w.start());
+    REQUIRE(waitFor([&] { return win.w.showsSetup() && !broker.got(Op::CardInfo).empty(); }));
+    waitFor([] { return false; }, 200);
+    SetupPage *page = win.w.setupPage();
+    REQUIRE(page->cardBoxes().size() == 1); // 82, P-256: listed, not usable; 9A is not a retired slot
+    CHECK_FALSE(page->cardBoxes()[0]->isEnabled());
+    CHECK(waitFor([&] { return page->generateButton()->isVisible(); }));
+    CHECK(page->generateButton()->text().contains(QStringLiteral("slot 84")));
+    win.render("setup-generate");
+    page->generateButton()->click();
+    REQUIRE(waitFor([&] { return broker.got(Op::CardGenerate).size() == 1; }));
+    CHECK(broker.got(Op::CardGenerate)[0].slot == 0x84);
+    // Read again: 84 is offered (and chosen, the first P-384 key); the next free slot is 85.
+    REQUIRE(waitFor([&] { return page->cardBoxes().size() == 2; }));
+    CHECK(page->cardBoxes()[1]->isChecked());
+    CHECK(page->cardBoxes()[1]->text().contains(QStringLiteral("84")));
+    CHECK(page->generateButton()->text().contains(QStringLiteral("slot 85")));
+}
+
+TEST_CASE("The custodies dialog's new key: generated through the hook, then added; a failure adds nothing")
+{
+    const QList<Custody> current{ { kCustodyPiv, 0x83, QStringLiteral("work") }, { kCustodyRecovery, 0, {} } };
+    Machine machine;
+    machine.cardRead = machine.card = machine.reader = true;
+    machine.cardSlots = { { 0x9A, 0x14, kUsedBySsh }, { 0x83, 0x14, kUsedByVault }, { 0x84, 0 }, { 0x85, 0 } };
+    std::vector<uint8_t> asked;
+    QString answer; // what the hook reports: empty = made
+    CustodyDialog d(current, machine, [&](uint8_t slot, std::function<void(const QString &)> done) {
+        asked.push_back(slot);
+        done(answer);
+    });
+    CHECK(d.freeSlot() == 0x84);
+    answer = QStringLiteral("the management key was wrong.");
+    d.generateCard(0x84, QStringLiteral("spare"));
+    CHECK(asked == std::vector<uint8_t>{ 0x84 });
+    CHECK(d.choices().size() == 2);
+    CHECK(d.note().contains(QStringLiteral("No key was generated: the management key was wrong.")));
+    answer.clear();
+    d.generateCard(0x84, QStringLiteral("spare"));
+    REQUIRE(d.choices().size() == 3);
+    CHECK(d.choices()[2].keep == -1);
+    CHECK(d.choices()[2].custody.slot == 0x84);
+    CHECK(d.choices()[2].custody.label == QStringLiteral("spare"));
+    CHECK_FALSE(d.rotates()); // an addition: the master stays
+    CHECK(d.freeSlot() == 0x85); // 84 is in the list now
+    // Without a hook (and in the window's tests' dialogs) there is no new-key entry and nothing is generated.
+    CustodyDialog plain(current, machine);
+    plain.generateCard(0x84, QStringLiteral("x"));
+    CHECK(plain.choices().size() == 2);
 }
 
 int main(int argc, char **argv)

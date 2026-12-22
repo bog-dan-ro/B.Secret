@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -19,26 +20,6 @@ namespace {
 
 constexpr uint8_t kP384 = 0x14;
 
-QString slotText(uint8_t slot)
-{
-    return QStringLiteral("%1").arg(slot, 2, 16, QLatin1Char('0')).toUpper();
-}
-
-QString algText(uint8_t alg)
-{
-    switch (alg) {
-    case 0x11:
-        return QStringLiteral("P-256");
-    case kP384:
-        return QStringLiteral("P-384");
-    case 0x06:
-        return QStringLiteral("RSA-1024");
-    case 0x07:
-        return QStringLiteral("RSA-2048");
-    }
-    return SetupPage::tr("algorithm %1").arg(alg, 2, 16, QLatin1Char('0'));
-}
-
 QLabel *wrapped(const QString &text = {})
 {
     auto *l = new QLabel(text);
@@ -48,6 +29,69 @@ QLabel *wrapped(const QString &text = {})
 }
 
 } // namespace
+
+QString slotText(uint8_t slot)
+{
+    return QStringLiteral("%1").arg(slot, 2, 16, QLatin1Char('0')).toUpper();
+}
+
+QString algText(uint8_t alg)
+{
+    switch (alg) {
+    case 0x03:
+        return QStringLiteral("3DES");
+    case 0x06:
+        return QStringLiteral("RSA-1024");
+    case 0x07:
+        return QStringLiteral("RSA-2048");
+    case 0x08:
+        return QStringLiteral("AES-128");
+    case 0x0A:
+        return QStringLiteral("AES-192");
+    case 0x0C:
+        return QStringLiteral("AES-256");
+    case 0x11:
+        return QStringLiteral("P-256");
+    case kP384:
+        return QStringLiteral("P-384");
+    }
+    return SetupPage::tr("algorithm %1").arg(alg, 2, 16, QLatin1Char('0'));
+}
+
+QList<uint8_t> Machine::p384Slots() const
+{
+    QList<uint8_t> out;
+    for (const proto::CardSlot &c : cardSlots) {
+        if (proto::retiredCardSlot(c.slot) && c.alg == kP384)
+            out.append(c.slot);
+    }
+    return out;
+}
+
+uint8_t Machine::freeSlot() const
+{
+    for (const proto::CardSlot &c : cardSlots) {
+        if (proto::retiredCardSlot(c.slot) && c.alg == 0 && !(c.usedBy & proto::kUsedByVault))
+            return c.slot;
+    }
+    return 0;
+}
+
+Machine machineFrom(const proto::CardInfoReply &info, bool tpm)
+{
+    Machine m;
+    m.cardRead = true;
+    m.reader = info.reader;
+    m.card = info.present;
+    m.pinTries = info.pinTries;
+    m.pukTries = info.pukTries;
+    m.keyAlg = info.keyAlg;
+    m.keyDefault = info.keyDefault;
+    for (const proto::CardSlot &c : info.cardSlots)
+        m.cardSlots.append(c);
+    m.tpm = tpm;
+    return m;
+}
 
 QString custodyText(const Custody &c)
 {
@@ -98,6 +142,12 @@ SetupPage::SetupPage(QWidget *parent) : QWidget(parent)
     m_warning = wrapped();
     m_create = new QPushButton(tr("Create vault"));
     connect(m_create, &QPushButton::clicked, this, &SetupPage::create);
+    m_generate = new QPushButton;
+    m_generate->setToolTip(tr("B.Secret asks for the card's management key in its own prompt"));
+    connect(m_generate, &QPushButton::clicked, this, [this] {
+        if (m_freeSlot)
+            emit generate(m_freeSlot);
+    });
     for (QCheckBox *box : { m_tpm, m_passphrase, m_recovery })
         connect(box, &QCheckBox::toggled, this, &SetupPage::update);
 
@@ -108,6 +158,7 @@ SetupPage::SetupPage(QWidget *parent) : QWidget(parent)
     column->addWidget(cardTitle);
     column->addLayout(m_cards);
     column->addLayout(noteRow);
+    column->addWidget(m_generate, 0, Qt::AlignLeft);
     column->addSpacing(8);
     column->addWidget(m_tpm);
     column->addWidget(m_passphrase);
@@ -139,7 +190,9 @@ void SetupPage::setMachine(const Machine &machine)
     while (QLayoutItem *item = m_cards->takeAt(0))
         delete item;
     bool first = true;
-    for (const proto::CardSlot &k : machine.keys) {
+    for (const proto::CardSlot &k : machine.cardSlots) {
+        if (!proto::retiredCardSlot(k.slot) || k.alg == 0)
+            continue; // a custody takes a key in a retired slot
         auto *box = new QCheckBox;
         auto *label = new QLineEdit;
         label->setMaxLength(static_cast<int>(proto::kMaxCustodyLabel));
@@ -164,15 +217,22 @@ void SetupPage::setMachine(const Machine &machine)
         m_cardBoxes.append(box);
         m_cardLabels.append(label);
     }
+    m_freeSlot = machine.card ? machine.freeSlot() : 0;
     if (!machine.cardRead)
         m_cardNote->setText(tr("B.Secret could not read the card for this window."));
+    else if (!machine.reader)
+        m_cardNote->setText(tr("No card reader found. Connect it, then look again."));
     else if (!machine.card)
         m_cardNote->setText(tr("No smart card found. Insert it, then look again."));
+    else if (first && m_freeSlot)
+        m_cardNote->setText(tr("The card has no P-384 key in a retired slot (82 to 95) yet: generate one."));
     else if (first)
-        m_cardNote->setText(tr("The card has no P-384 key in a retired slot (82 to 95). Generate one with "
-                               "yubico-piv-tool, then look again."));
+        m_cardNote->setText(tr("The card has no P-384 key in a retired slot (82 to 95), and no empty one to generate "
+                               "a key in."));
     else
         m_cardNote->setText(QString());
+    m_generate->setText(tr("Generate a P-384 key in card slot %1").arg(slotText(m_freeSlot)));
+    m_generate->setVisible(m_freeSlot != 0);
     m_cardNote->setVisible(!m_cardNote->text().isEmpty());
     m_tpm->setEnabled(machine.tpm);
     if (!machine.tpm) {
@@ -211,6 +271,7 @@ void SetupPage::update()
 {
     const QList<Custody> w = wanted();
     m_create->setEnabled(!w.isEmpty() && !m_busy);
+    m_generate->setEnabled(!m_busy);
     const bool escrow = m_passphrase->isChecked() || m_recovery->isChecked();
     m_warning->setText(w.isEmpty()      ? tr("Choose at least one.")
                                : escrow ? QString()
@@ -219,8 +280,9 @@ void SetupPage::update()
     m_warning->setVisible(!m_warning->text().isEmpty());
 }
 
-CustodyDialog::CustodyDialog(const QList<Custody> &current, const Machine &machine, QWidget *parent)
-    : QDialog(parent), m_current(current), m_machine(machine)
+CustodyDialog::CustodyDialog(const QList<Custody> &current, const Machine &machine, GenerateKey generate,
+                             QWidget *parent)
+    : QDialog(parent), m_current(current), m_machine(machine), m_generateKey(std::move(generate))
 {
     setWindowTitle(tr("Custodies"));
     for (qsizetype i = 0; i < current.size(); ++i)
@@ -235,17 +297,27 @@ CustodyDialog::CustodyDialog(const QList<Custody> &current, const Machine &machi
     m_add->setText(tr("Add"));
     m_add->setPopupMode(QToolButton::InstantPopup);
     auto *menu = new QMenu(m_add);
-    for (const proto::CardSlot &k : machine.keys) {
-        if (k.alg != kP384)
-            continue;
-        QAction *a = menu->addAction(tr("Card slot %1").arg(slotText(k.slot)));
-        a->setData(QVariant::fromValue(int(k.slot)));
-        connect(a, &QAction::triggered, this, [this, slot = k.slot] {
+    for (const uint8_t slot : machine.p384Slots()) {
+        QAction *a = menu->addAction(tr("Card slot %1").arg(slotText(slot)));
+        a->setData(QVariant::fromValue(int(slot)));
+        connect(a, &QAction::triggered, this, [this, slot] {
             bool ok = false;
             const QString label = QInputDialog::getText(this, tr("Card slot %1").arg(slotText(slot)), tr("Label:"),
                                                         QLineEdit::Normal, {}, &ok);
             if (ok)
                 addCard(slot, label.trimmed().left(static_cast<int>(proto::kMaxCustodyLabel)));
+        });
+    }
+    if (m_generateKey) {
+        // Its slot is chosen when the menu opens: the first empty retired slot not in the list yet.
+        m_newKey = menu->addAction(QString());
+        connect(m_newKey, &QAction::triggered, this, [this] {
+            const uint8_t slot = freeSlot();
+            bool ok = false;
+            const QString label = QInputDialog::getText(this, tr("A new key in card slot %1").arg(slotText(slot)),
+                                                        tr("Label for the new key:"), QLineEdit::Normal, {}, &ok);
+            if (ok && slot)
+                generateCard(slot, label.trimmed().left(static_cast<int>(proto::kMaxCustodyLabel)));
         });
     }
     if (machine.tpm)
@@ -257,6 +329,13 @@ CustodyDialog::CustodyDialog(const QList<Custody> &current, const Machine &machi
             [this] { addNew(proto::kCustodyRecovery); });
     connect(menu, &QMenu::aboutToShow, this, [this, menu] {
         for (QAction *a : menu->actions()) {
+            if (a == m_newKey) {
+                const uint8_t slot = freeSlot();
+                a->setText(slot ? tr("A new key in card slot %1…").arg(slotText(slot))
+                                : tr("A new key on the card (no empty retired slot)"));
+                a->setEnabled(slot != 0 && m_rows.size() < static_cast<qsizetype>(proto::kMaxEnrol));
+                continue;
+            }
             const bool card = a->data().isValid();
             const uint8_t slot = static_cast<uint8_t>(a->data().toInt());
             bool used = false;
@@ -342,6 +421,41 @@ void CustodyDialog::addCard(uint8_t slot, const QString &label)
 {
     m_rows.append(Choice{ -1, Custody{ proto::kCustodyPiv, slot, label } });
     refresh(static_cast<int>(m_rows.size()) - 1);
+}
+
+uint8_t CustodyDialog::freeSlot() const
+{
+    for (const proto::CardSlot &c : m_machine.cardSlots) {
+        const bool listed = std::ranges::any_of(m_rows, [&](const Choice &r) {
+            return r.custody.type == proto::kCustodyPiv && r.custody.slot == c.slot;
+        });
+        if (proto::retiredCardSlot(c.slot) && c.alg == 0 && !(c.usedBy & proto::kUsedByVault) && !listed)
+            return c.slot;
+    }
+    return 0;
+}
+
+void CustodyDialog::generateCard(uint8_t slot, const QString &label)
+{
+    if (!m_generateKey || !slot)
+        return;
+    setEnabled(false);
+    m_note->setText(tr("Answer B.Secret's question for the card's management key."));
+    m_generateKey(slot, [self = QPointer(this), this, slot, label](const QString &error) {
+        if (!self)
+            return; // closed meanwhile
+        setEnabled(true);
+        if (!error.isEmpty()) {
+            refresh(currentRow());
+            m_note->setText(tr("No key was generated: %1").arg(error));
+            return;
+        }
+        for (proto::CardSlot &c : m_machine.cardSlots) {
+            if (c.slot == slot)
+                c.alg = kP384;
+        }
+        addCard(slot, label);
+    });
 }
 
 void CustodyDialog::addNew(uint16_t type)
