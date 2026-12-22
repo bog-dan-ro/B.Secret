@@ -12,7 +12,7 @@ Build-Depends: debhelper-compat (= 13),
                libssl-dev (>= 3),
                libpcsclite-dev,
                libsystemd-dev (>= 253),
-               libsafecpp-dev (>= 1.0),
+               qt6-base-dev (>= 6.8),
                libtss2-dev [!sparc64],
                doctest-dev <!nocheck>,
 Standards-Version: 4.7.2
@@ -22,11 +22,12 @@ Homepage: https://bog-dan.go.ro/
 Package: bsecret
 Architecture: linux-any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Recommends: pcscd
+Recommends: pcscd,
+            bsecret-manager
 Enhances: bqs
-# bqs links B.Secret's prompt codec in statically; 0.2.0 changed the prompt
-# protocol (docs/protocols.md §3), so an older bqs cannot drive this core.
-Breaks: bqs (<< 0.2.20~)
+# bqs links B.Secret's prompt codec in statically; 0.3.0 added prompts to the
+# protocol (docs/protocols.md §3) that an older bqs cannot draw.
+Breaks: bqs (<< 0.2.21~)
 Description: hardened secret manager for the B.QS desktop
  B.Secret keeps passwords and keys for the B.QS desktop. Each secret belongs
  to the program that stored it, identified by the kernel rather than by what
@@ -41,6 +42,24 @@ Description: hardened secret manager for the B.QS desktop
  GIT_ASKPASS) and pinentry-bsecret (gpg-agent) put other programs' password
  questions on its own prompt path. B.QS starts it; on its own it does
  nothing.
+
+Package: bsecret-manager
+Architecture: linux-any
+# The core lets in only the manager it was built with (its path) and speaks
+# the same protocol. The manager runs on Wayland only.
+Depends: ${shlibs:Depends}, ${misc:Depends},
+         bsecret (= ${binary:Version}),
+         qt6-wayland
+Enhances: bqs
+Description: hardened secret manager for the B.QS desktop - graphical manager
+ B.Secret keeps passwords and keys for the B.QS desktop. This is its window,
+ "B.Secret" in the applications menu: it shows every program's entries,
+ creates, edits, moves and deletes them, sets the vault up, changes what
+ unlocks it, and manages the smart card - its PIN, its PUK and new keys.
+ .
+ It works only when B.QS starts it from the menu, and only after the user
+ agrees in a prompt that B.QS draws itself. It holds no key and does no
+ cryptography; that stays in bsecret-core.
 
 Package: bsecret-dev
 Architecture: linux-any

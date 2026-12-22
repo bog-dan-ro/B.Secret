@@ -1,3 +1,15 @@
+bsecret (0.3.0-1) unstable; urgency=medium
+
+  * New upstream release: bsecret-manager, the graphical manager. It shows
+    and edits every program's entries, sets up the vault and changes what
+    unlocks it, and manages the smart card (PIN, PUK, a new key).
+  * New package bsecret-manager; bsecret recommends it.
+  * Breaks: bqs (<< 0.2.21~): the prompt protocol gained four prompts
+    (docs/protocols.md §3).
+  * Build-depend on qt6-base-dev; drop libsafecpp-dev, no longer used.
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 22 Dec 2026 19:59:06 +0200
+
 bsecret (0.2.0-1) unstable; urgency=medium
 
   * New upstream release: the confined core with the broker's flags and
