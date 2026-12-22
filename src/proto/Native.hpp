@@ -23,6 +23,26 @@ constexpr uint16_t kCustodyRecovery = 5;
 std::string_view custodyName(uint16_t type);
 constexpr size_t kMaxEnrol = 16;
 constexpr size_t kMaxCustodyLabel = 64;
+// An entry's metadata as the wire encodes it (collection str8, label str16, attributes, content type str8): at most
+// this, so that every entry fits a ManagerList reply with its owner (handoff 10). Checked by the core.
+constexpr size_t kMaxMetadata = 60 * 1024;
+constexpr size_t kMaxOwner = 255; // an owner id, as the vault stores it
+constexpr size_t kMaxManagerIds = 1024; // the entries one ManagerChange acts on
+// CustodySet: an item that keeps one of the vault's recipients rather than naming a new custody.
+constexpr uint16_t kCustodyKeep = 0;
+constexpr uint8_t kFirstCardSlot = 0x82; // the retired slots, 0x82..0x95: the only ones a custody or CardGenerate uses
+constexpr uint8_t kLastCardSlot = 0x95;
+// CardInfo lists 9A, 9C, 9D, 9E and the retired slots.
+constexpr size_t kMaxCardSlots = 4 + (kLastCardSlot - kFirstCardSlot + 1);
+constexpr bool retiredCardSlot(uint8_t slot)
+{
+    return slot >= kFirstCardSlot && slot <= kLastCardSlot;
+}
+constexpr bool cardInfoSlot(uint8_t slot)
+{
+    return slot == 0x9A || slot == 0x9C || slot == 0x9D || slot == 0x9E || retiredCardSlot(slot);
+}
+constexpr size_t kP384Point = 97; // an uncompressed P-384 point: 04 || x || y
 
 enum class Op : uint16_t {
     Status = 1,
@@ -44,7 +64,28 @@ enum class Op : uint16_t {
     SshSign = 15,
     // Single sign-on on or off (handoff 05, SSO4): on asks B.QS to confirm, off does not.
     Sso = 16,
+    // The manager's (handoff 10, docs/manager.md): every owner's entries. The core runs them only for the installed
+    // bsecret-manager, clean, that B.QS started from its entry, after B.QS's ManagerAccess prompt (until lock).
+    ManagerList = 17,
+    ManagerGet = 18,
+    ManagerPut = 19,
+    ManagerChange = 20,
+    // The vault's custodies (handoff 10, stage 2): the manager's too, behind the same gate and grant; and what the card
+    // holds, read without a PIN, behind the gate only (it needs no vault).
+    CustodySet = 21,
+    CardInfo = 22,
+    // The smart card (handoff 10, stage 3): its PIN and PUK, and a key generated in a retired slot. Behind the gate
+    // only, as CardInfo (the setup generates a key before any vault exists); B.QS's CardSecret prompt, in which the
+    // values are typed, is the confirmation.
+    CardPin = 23,
+    CardGenerate = 24,
 };
+// The manager's operations (docs/manager.md), 17..24: the core runs them only for the installed manager (the gate), and
+// the broker makes its clean check (docs/sso.md) for each, since the gate rests on it.
+constexpr bool managerOp(Op op)
+{
+    return op >= Op::ManagerList && op <= Op::CardGenerate;
+}
 constexpr size_t kMaxSshBlob = 2048; // a key, host key or signature blob
 constexpr size_t kMaxSshData = 8192; // what ssh asks to sign
 constexpr size_t kMaxSshSessionId = 64;
@@ -160,9 +201,82 @@ struct SsoRequest
 {
     bool on = false;
 };
+// The entries from position from in the vault's index, as many as fit one reply.
+struct ManagerListRequest
+{
+    uint32_t from = 0;
+};
+// The value of any owner's entry.
+struct ManagerGetRequest
+{
+    SecretId id{};
+};
+// Creates an entry for any owner (id all zero: mask must be kPutAll), or changes one in place (at least one bit; the
+// id stays). A new owner re-encrypts the entry for that owner. Only the fields the mask names are on the wire, in
+// this order.
+constexpr uint8_t kPutOwner = 1;
+constexpr uint8_t kPutCollection = 2;
+constexpr uint8_t kPutLabel = 4;
+constexpr uint8_t kPutAttributes = 8;
+constexpr uint8_t kPutValue = 16; // the value and its content type
+constexpr uint8_t kPutAll = kPutOwner | kPutCollection | kPutLabel | kPutAttributes | kPutValue;
+struct ManagerPutRequest
+{
+    SecretId id{};
+    uint8_t mask = 0;
+    std::string_view owner; // u8 length, 1..kMaxOwner: "exe:" and an absolute path
+    std::string_view collection;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    ByteView value; // <= kMaxValue
+};
+enum class ManagerAction : uint8_t {
+    Delete = 1,
+    Unmark = 2, // clear "always for this program" (single sign-on's mark)
+    SetCollection = 3, // move to collection (the request's)
+};
+constexpr uint8_t kLastManagerAction = static_cast<uint8_t>(ManagerAction::SetCollection);
+// One action on 1..kMaxManagerIds entries of any owners, all or none.
+struct ManagerChangeRequest
+{
+    ManagerAction action = ManagerAction::Delete;
+    std::string_view collection; // u8 length; only on the wire for SetCollection
+    std::vector<SecretId> ids; // u16 count
+};
+// The custodies the vault is to open with, in the order the core is to try them: each item keeps one of the vault's
+// recipients (type kCustodyKeep, its position in the vault) or is a new custody as Enrol names one. A recipient not
+// kept is removed, and that makes a new master key (decision 5, docs/manager.md).
+struct CustodyItem
+{
+    uint16_t type = kCustodyKeep; // or kCustody*
+    uint8_t index = 0; // kCustodyKeep: the recipient's position in the vault, < kMaxEnrol
+    uint8_t slot = 0; // a new card custody: a retired slot 0x82..0x95
+    std::string_view label; // a new card custody: <= kMaxCustodyLabel
+};
+struct CustodySetRequest
+{
+    std::vector<CustodyItem> items; // 1..kMaxEnrol
+};
+struct CardInfoRequest
+{
+};
+// Change the PIN, change the PUK, or unblock the PIN with the PUK (CardAction 1..3): the values are typed in B.QS.
+struct CardPinRequest
+{
+    CardAction action = CardAction::ChangePin;
+};
+// A P-384 key generated in an empty retired slot that no custody of the vault uses; the management key is typed in
+// B.QS. Any slot is encoded: the core refuses the others (Policy).
+struct CardGenerateRequest
+{
+    uint8_t slot = 0;
+};
 using Request = std::variant<StatusRequest, StoreRequest, SearchRequest, GetRequest, DeleteRequest, HmacRequest,
                              DeriveRequest, LockRequest, EnrolRequest, ItemRequest, UpdateRequest, UnlockRequest,
-                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest>;
+                             AskRequest, SshIdentitiesRequest, SshSignRequest, SsoRequest, ManagerListRequest,
+                             ManagerGetRequest, ManagerPutRequest, ManagerChangeRequest, CustodySetRequest,
+                             CardInfoRequest, CardPinRequest, CardGenerateRequest>;
 
 Op opOf(const Request &request);
 Result<ByteView> encodeRequest(std::span<uint8_t> out, uint32_t id, const Request &request);
@@ -173,12 +287,24 @@ struct DecodedRequest
 };
 Result<DecodedRequest> decodeRequest(ByteView message);
 
-// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock and Sso have none).
+// An entry's metadata as the wire encodes it (kMaxMetadata).
+size_t metadataSize(std::string_view collection, std::string_view label, const Attributes &attributes,
+                    std::string_view contentType);
+
+// Reply bodies, one per operation (Delete, Lock, Enrol, Update, Unlock, Sso, CustodySet and CardPin have none;
+// ManagerGet answers as Get, ManagerPut as Store).
+struct CustodyInfo
+{
+    uint16_t type = 0; // the recipient type
+    uint8_t slot = 0; // a card's slot; 0 for the others
+    std::string_view label; // u8 length: a card's label; empty for the others
+};
 struct StatusReply
 {
     bool locked = true;
-    std::vector<uint16_t> custodies; // recipient types the vault can be opened with
+    std::vector<CustodyInfo> custodies; // u8 count: what the vault can be opened with, in the order the core tries
     bool sso = false; // single sign-on is on (while locked: as the vault's header says, not yet authenticated)
+    bool tpm = false; // this machine has a TPM the core can make a custody with
 };
 struct StoreReply
 {
@@ -235,8 +361,67 @@ struct SshSignReply
 {
     ByteView signature; // u16 length <= kMaxSshBlob: the SSH signature blob
 };
+struct ManagerItem
+{
+    std::string_view owner; // u8 length, 1..kMaxOwner
+    SecretId id{};
+    std::string_view collection;
+    std::string_view label;
+    Attributes attributes;
+    std::string_view contentType;
+    uint64_t created = 0;
+    uint64_t modified = 0;
+    uint32_t policy = 0; // the vault's policy bits: bit 0 = "always for this program"
+};
+// Its size in a ManagerListReply: the core fills a reply up to kMaxMessage.
+size_t encodedSize(const ManagerItem &item);
+constexpr size_t kManagerListOverhead = kHeaderSize + 5 + 8 + 4 + 4 + 2; // header, status, epoch, total, next, count
+struct ManagerListReply
+{
+    uint64_t epoch = 0; // the vault's: a listing whose epoch moves between replies starts again
+    uint32_t total = 0; // entries in the vault
+    uint32_t next = 0; // the position after the last item; total at the end
+    std::vector<ManagerItem> items; // u16 count
+};
+struct ManagerChangeReply
+{
+    uint16_t changed = 0;
+};
+// A slot the card has, with the algorithm its GET METADATA reports (0: empty; 0x14: P-384, the only one a custody
+// takes), and who uses it.
+constexpr uint8_t kUsedByVault = 1; // a custody of this vault
+constexpr uint8_t kUsedBySsh = 2; // B.Secret's SSH agent (9A)
+struct CardSlot
+{
+    uint8_t slot = 0; // 9A, 9C, 9D, 9E, 0x82..0x95
+    uint8_t alg = 0;
+    uint8_t usedBy = 0; // kUsedBy* bits
+};
+// Whether the card's management key is still the factory default, as its GET METADATA says (PivApplet 0.9.0 does
+// not say).
+enum class KeyDefault : uint8_t {
+    No = 0,
+    Yes = 1,
+    Unknown = 2,
+};
+// What the card says without a PIN (no try spent): handoff 10, D4.
+struct CardInfoReply
+{
+    bool reader = false; // a card reader is there
+    bool present = false; // a PIV card answered (only with a reader)
+    int16_t pinTries = -1; // the PIN's tries left; -1: unknown
+    int16_t pukTries = -1; // the PUK's
+    uint8_t keyAlg = 0; // the management key's algorithm (0x03 3DES, 0x08/0x0A/0x0C AES-128/192/256); 0: unknown
+    KeyDefault keyDefault = KeyDefault::Unknown;
+    std::vector<CardSlot> cardSlots; // u8 count <= kMaxCardSlots, each slot once: the card's; none unless present
+};
+struct CardGenerateReply
+{
+    std::array<uint8_t, kP384Point> point{}; // the new key's public point, as the card returned it
+};
 using ReplyBody = std::variant<StatusReply, StoreReply, SearchReply, GetReply, HmacReply, DeriveReply, EmptyReply,
-                               ItemReply, AskReply, SshIdentitiesReply, SshSignReply>;
+                               ItemReply, AskReply, SshIdentitiesReply, SshSignReply, ManagerListReply,
+                               ManagerChangeReply, CardInfoReply, CardGenerateReply>;
 
 // An error reply: header || status, nothing else.
 Result<ByteView> encodeError(std::span<uint8_t> out, Op op, uint32_t id, Error error);

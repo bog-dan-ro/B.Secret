@@ -5,9 +5,10 @@ namespace bsecret::proto {
 
 namespace {
 
-constexpr uint16_t kTypes[] = { kUnlockPrompt,    kConsentPrompt,    kStateNote, kConfirmEnrolPrompt,
-                                kNewSecretPrompt, kShowSecretPrompt, kAskPrompt, kSshSignPrompt,
-                                kLaunchQuery,     kConfirmSsoPrompt };
+constexpr uint16_t kTypes[] = { kUnlockPrompt,         kConsentPrompt,       kStateNote,           kConfirmEnrolPrompt,
+                                kNewSecretPrompt,      kShowSecretPrompt,    kAskPrompt,           kSshSignPrompt,
+                                kLaunchQuery,          kConfirmSsoPrompt,    kManagerAccessPrompt, kCardSecretPrompt,
+                                kConfirmCustodyPrompt, kRecoveryChoicePrompt };
 static_assert(std::size(kTypes) == std::variant_size_v<Prompt>);
 
 constexpr size_t kMaxItems = 16;
@@ -16,7 +17,8 @@ bool answerable(uint16_t type)
 {
     return type == kUnlockPrompt || type == kConsentPrompt || type == kConfirmEnrolPrompt || type == kNewSecretPrompt
             || type == kShowSecretPrompt || type == kAskPrompt || type == kSshSignPrompt || type == kLaunchQuery
-            || type == kConfirmSsoPrompt;
+            || type == kConfirmSsoPrompt || type == kManagerAccessPrompt || type == kCardSecretPrompt
+            || type == kConfirmCustodyPrompt || type == kRecoveryChoicePrompt;
 }
 
 // The Answer alternative a prompt type is answered with.
@@ -35,10 +37,11 @@ Consent maxConsent(uint16_t type)
     return type == kConsentPrompt ? Consent::AllowAlways : Consent::AllowUntilLock;
 }
 
-// An answer's byte bounds by prompt type: an Ask's answer may be empty (a confirmation, an empty text).
+// An answer's byte bounds by prompt type: an Ask's answer may be empty (a confirmation, an empty text), and so may a
+// RecoveryChoice's (a new key).
 size_t minAnswer(uint16_t type)
 {
-    return type == kAskPrompt ? 0 : 1;
+    return type == kAskPrompt || type == kRecoveryChoicePrompt ? 0 : 1;
 }
 size_t maxAnswer(uint16_t type)
 {
@@ -67,6 +70,48 @@ void body(SpanWriter &out, const LaunchQuery &q)
 void body(SpanWriter &out, const ConfirmSsoPrompt &p)
 {
     wire::str16(out, p.exe);
+}
+void body(SpanWriter &out, const ManagerAccessPrompt &p)
+{
+    wire::str16(out, p.exe);
+}
+void body(SpanWriter &out, const ConfirmCustodyPrompt &p)
+{
+    if (p.lines.empty() || p.lines.size() > kMaxCustodyLines)
+        return out.fail();
+    wire::str16(out, p.exe);
+    out.u8(p.rotate ? 1 : 0);
+    out.u8(static_cast<uint8_t>(p.lines.size()));
+    for (const CustodyLine &l : p.lines) {
+        const auto change = static_cast<uint8_t>(l.change);
+        if (change < 1 || change > static_cast<uint8_t>(CustodyChange::Removed))
+            return out.fail();
+        out.u8(change);
+        out.u16(l.custody);
+        wire::str8(out, l.label);
+    }
+}
+bool validCardSecret(const CardSecretPrompt &p)
+{
+    const auto action = static_cast<uint8_t>(p.action);
+    const auto what = static_cast<uint8_t>(p.what);
+    return action >= 1 && action <= static_cast<uint8_t>(CardAction::Generate) && what >= 1 && what <= kLastCardSecret
+            && p.tries >= kTriesUnknown;
+}
+void body(SpanWriter &out, const CardSecretPrompt &p)
+{
+    if (!validCardSecret(p))
+        return out.fail();
+    wire::str16(out, p.exe);
+    out.u8(static_cast<uint8_t>(p.action));
+    out.u8(static_cast<uint8_t>(p.what));
+    out.u16(static_cast<uint16_t>(p.tries));
+    out.u8(p.slot);
+    out.u8(p.alg);
+}
+void body(SpanWriter &out, const RecoveryChoicePrompt &p)
+{
+    out.u8(p.again ? 1 : 0);
 }
 void body(SpanWriter &out, const StateNote &n)
 {
@@ -154,6 +199,43 @@ Result<Prompt> readPrompt(uint16_t type, Reader &in)
         return LaunchQuery{ in.u64() };
     case kConfirmSsoPrompt:
         return ConfirmSsoPrompt{ wire::str16(in) };
+    case kManagerAccessPrompt:
+        return ManagerAccessPrompt{ wire::str16(in) };
+    case kConfirmCustodyPrompt: {
+        ConfirmCustodyPrompt p;
+        p.exe = wire::str16(in);
+        const uint8_t rotate = in.u8();
+        p.rotate = rotate == 1;
+        const uint8_t count = in.u8();
+        if (rotate > 1 || count < 1 || count > kMaxCustodyLines)
+            in.fail();
+        for (uint8_t i = 0; i < count && in.ok(); ++i) {
+            const uint8_t change = in.u8();
+            const uint16_t custody = in.u16();
+            if (change < 1 || change > static_cast<uint8_t>(CustodyChange::Removed))
+                in.fail();
+            p.lines.push_back({ static_cast<CustodyChange>(change), custody, wire::str8(in) });
+        }
+        return p;
+    }
+    case kCardSecretPrompt: {
+        CardSecretPrompt p;
+        p.exe = wire::str16(in);
+        p.action = static_cast<CardAction>(in.u8());
+        p.what = static_cast<CardSecret>(in.u8());
+        p.tries = static_cast<int16_t>(in.u16());
+        p.slot = in.u8();
+        p.alg = in.u8();
+        if (!validCardSecret(p))
+            in.fail();
+        return p;
+    }
+    case kRecoveryChoicePrompt: {
+        const uint8_t again = in.u8();
+        if (again > 1)
+            in.fail();
+        return RecoveryChoicePrompt{ again == 1 };
+    }
     case kStateNote: {
         const uint8_t locked = in.u8();
         if (locked > 1)
@@ -231,7 +313,8 @@ uint16_t typeOf(const Prompt &prompt)
 
 bool takesSecret(uint16_t promptType)
 {
-    return promptType == kUnlockPrompt || promptType == kNewSecretPrompt || promptType == kAskPrompt;
+    return promptType == kUnlockPrompt || promptType == kNewSecretPrompt || promptType == kAskPrompt
+            || promptType == kCardSecretPrompt || promptType == kRecoveryChoicePrompt;
 }
 
 Result<ByteView> encodePrompt(std::span<uint8_t> out, uint32_t id, const Prompt &prompt)

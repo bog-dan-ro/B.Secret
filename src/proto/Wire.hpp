@@ -46,6 +46,15 @@ constexpr uint8_t kLastAskKind = static_cast<uint8_t>(AskKind::Message);
 constexpr size_t kMaxAskText = 4096; // the description
 constexpr size_t kMaxAskAnswer = 255;
 
+// What the manager does with the smart card (native CardPin, CardGenerate; the CardSecret prompt names it too).
+enum class CardAction : uint8_t {
+    ChangePin = 1,
+    ChangePuk = 2,
+    UnblockPin = 3, // with the PUK
+    Generate = 4, // a key in a retired slot: the CardSecret prompt's only, CardPin takes 1..3
+};
+constexpr uint8_t kLastCardPinAction = static_cast<uint8_t>(CardAction::UnblockPin);
+
 // A reply's status: nothing for success, else the error (detail as i32 on the wire).
 using ReplyStatus = std::optional<Error>;
 

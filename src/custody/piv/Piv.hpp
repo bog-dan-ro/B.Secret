@@ -10,6 +10,9 @@
 #include "ApduTransport.hpp"
 #include "vault/Recipient.hpp"
 
+#include <optional>
+#include <vector>
+
 namespace bsecret::piv {
 
 struct SlotKey
@@ -22,6 +25,61 @@ struct SlotKey
 // Card session (no reset): SELECT, GET METADATA of the slot. A P-384 key with a valid public point;
 // any other key is Unsupported.
 Result<SlotKey> readSlotKey(ApduTransport &card, uint8_t slot);
+
+// A key reference's algorithm as its GET METADATA reports it: 0 for an empty slot.
+struct SlotAlg
+{
+    uint8_t slot = 0;
+    uint8_t alg = 0;
+};
+
+// What the card says about itself without a PIN (the manager's card page, handoff 10 D4). Card session (no reset):
+// SELECT; empty VERIFY of the PIN (63Cx: tries left, no try spent); the PUK's tries from GET METADATA 81 where its tag
+// 06 is YubiKey's (total, left), else from an empty VERIFY of the PUK, which PivApplet 0.9.0 answers like the PIN's
+// (its tag 06 is the total); GET METADATA of the management key (9B: algorithm, and the default flag where the card
+// has one — PivApplet 0.9.0 has none); GET METADATA of 9A, 9C, 9D, 9E and 82..95. A slot the card does not have
+// (6A86) is left out; one without a key (metadata without an algorithm, or 6A88) is listed with algorithm 0.
+constexpr int kTriesUnknown = -1; // a count the card did not give: a PIN left verified by another client, or a PUK
+struct CardState
+{
+    int pinTries = kTriesUnknown;
+    int pukTries = kTriesUnknown;
+    uint8_t keyAlg = 0; // 0: the card did not say
+    std::optional<bool> keyDefault; // none: the card does not say
+    std::vector<SlotAlg> slots; // 9A, 9C, 9D, 9E, then the retired slots, as the card has them
+};
+Result<CardState> cardState(ApduTransport &card);
+
+// Card session (no reset, no PIN): SELECT, GET METADATA of each reference: its algorithm, 0 for an empty slot. A
+// reference the card does not have (6A86) is CardStatus.
+Result<std::vector<uint8_t>> algorithms(ApduTransport &card, std::span<const uint8_t> refs);
+// Card session (no reset): SELECT and the PUK's tries left, as cardState reads them.
+Result<int> pukTries(ApduTransport &card);
+// An empty session ended with a card reset: drops a verified PIN another client left behind.
+Result<void> resetCard(ApduTransport &card);
+
+// Card session, always ended with a card reset: SELECT; the tries of the PIN (Pin) or the PUK (Puk, Unblock) must
+// still be triesShown (what the prompt showed: anything else means the card was used meanwhile); then one CHANGE
+// REFERENCE DATA (Pin, Puk: current || next) or RESET RETRY COUNTER (Unblock: the PUK || a new PIN), each value padded
+// to 8 bytes with FF, never retried. current, next: 6..8 bytes. A wrong current value is PinRefused with the tries
+// left, a blocked one PinBlocked.
+enum class PinChange { Pin, Puk, Unblock };
+Result<void> changePin(ApduTransport &card, PinChange what, ByteView current, ByteView next, int triesShown);
+
+// The management key's algorithms (GET METADATA 9B): 3DES (a 24-byte key), AES-128, -192, -256.
+constexpr uint8_t kAlg3Des = 0x03;
+constexpr uint8_t kAlgAes128 = 0x08;
+constexpr uint8_t kAlgAes192 = 0x0A;
+constexpr uint8_t kAlgAes256 = 0x0C;
+constexpr uint8_t kManagementKey = 0x9B;
+// The key length an algorithm takes; 0 for any other.
+size_t managementKeySize(uint8_t alg);
+// Card session, always ended with a card reset: SELECT; GET METADATA of slot, which must hold no key (Policy, detail:
+// its algorithm); mutual authentication with the management key — GENERAL AUTHENTICATE on 9B for the card's witness,
+// decrypted here, sent back with a challenge of ours whose encryption the card must return (a wrong key: AuthFailed);
+// GENERATE ASYMMETRIC KEY PAIR, P-384, no certificate. The new key's public point. slot: retired, else Policy.
+// challenge: ours, one cipher block; empty: random (tests replay a recorded session with its own).
+Result<SlotKey> generate(ApduTransport &card, uint8_t slot, uint8_t keyAlg, ByteView key, ByteView challenge = {});
 
 // The PIV AUTH key (slot 9A), which B.Secret's SSH agent signs with (handoff 05, B): as readSlotKey.
 // The vault never uses 9A; only these two functions touch it.

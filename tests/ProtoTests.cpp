@@ -122,9 +122,16 @@ TEST_CASE("Native replies round trip, success and every error")
         CHECK_FALSE(decoded->status);
         return decoded->body;
     };
-    const auto st = std::get<StatusReply>(reply(Op::Status, StatusReply{ false, { 1, 3, 5 } }));
+    const auto st = std::get<StatusReply>(
+            reply(Op::Status, StatusReply{ false, { { 2, 0x83, "work card" }, { 3, 0, {} }, { 5, 0, {} } } }));
     CHECK_FALSE(st.locked);
-    CHECK(st.custodies == std::vector<uint16_t>{ 1, 3, 5 });
+    REQUIRE(st.custodies.size() == 3);
+    CHECK(st.custodies[0].type == 2);
+    CHECK(st.custodies[0].slot == 0x83);
+    CHECK(st.custodies[0].label == "work card");
+    CHECK(st.custodies[1].type == 3);
+    CHECK(st.custodies[2].type == 5);
+    CHECK(st.custodies[2].label.empty());
     CHECK(std::get<StoreReply>(reply(Op::Store, StoreReply{ someId() })).id == someId());
     ItemInfo item{ someId(), "login", "ssh key", { { "service", "ssh" } }, "text/plain", 10, 20 };
     const auto sr = std::get<SearchReply>(reply(Op::Search, SearchReply{ { item, item } }));
@@ -250,7 +257,7 @@ TEST_CASE("Item, Update, Unlock (the Secret Service shim's ops): bytes, round tr
     longer.push_back(0);
     CHECK_FALSE(decodeRequest(longer));
     Bytes unknown = label;
-    unknown[0] = 17;
+    unknown[0] = static_cast<uint8_t>(Op::CardGenerate) + 1; // the first type no op has
     CHECK(decodeRequest(unknown).error().code == Errc::Unsupported);
 
     // Replies: Item answers with one item, Update and Unlock with nothing.
@@ -720,13 +727,13 @@ TEST_CASE("Single sign-on: Sso op, Status flag, the peer's inode and check, Laun
     checkTruncations(encoded(encodeRequest(buffer(), 1, SsoRequest{ true })), decodeRequest);
     CHECK(encoded(encodeReply(buffer(), Op::Sso, 1, EmptyReply{})) == hex("1080 0000 01000000 00 00000000"));
     CHECK_FALSE(encodeReply(buffer(), Op::Sso, 1, StatusReply{}));
-    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ false, { 4 }, true }));
-    CHECK(status == hex("0180 0000 01000000 00 00000000 00 01 0400 01"));
+    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ false, { { 4, 0, {} } }, true }));
+    CHECK(status == hex("0180 0000 01000000 00 00000000 00 01 0400 00 00 01 00"));
     auto s = decodeReply(status);
     REQUIRE(s);
     CHECK(std::get<StatusReply>(s->body).sso);
     Bytes badStatus = status;
-    badStatus.back() = 2;
+    badStatus[badStatus.size() - 2] = 2;
     CHECK_FALSE(decodeReply(badStatus));
 
     // Forward: inode u64 and the check u8 after the cgroup id.
@@ -801,4 +808,430 @@ TEST_CASE("Single sign-on: Sso op, Status flag, the peer's inode and check, Laun
     checkTruncations(confirm, decodePrompt);
     CHECK(decodeAnswer(encoded(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowOnce))));
     CHECK_FALSE(encodeAnswer(buffer(), kConfirmSsoPrompt, 4, Consent::AllowAlways));
+}
+
+namespace {
+
+ManagerPutRequest putRequest(const SecretId &id, uint8_t mask, std::string_view owner = {},
+                             std::string_view collection = {}, std::string_view label = {})
+{
+    ManagerPutRequest r;
+    r.id = id;
+    r.mask = mask;
+    r.owner = owner;
+    r.collection = collection;
+    r.label = label;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("Manager ops (handoff 10): bytes, round trips, the put mask, change bounds, the list's items and sizes")
+{
+    // ManagerList: from u32; its reply epoch, total, next, then items with owner and policy.
+    CHECK(encoded(encodeRequest(buffer(), 1, ManagerListRequest{ 0x0102 })) == hex("1100 0000 01000000 02010000"));
+    CHECK(std::get<ManagerListRequest>(roundTrip(ManagerListRequest{ 300 })).from == 300);
+    const ManagerItem item{ "exe:/b", someId(), "g", "L", { { "n", "v" } }, "t", 1, 2, 1 };
+    const Bytes list = encoded(encodeReply(buffer(), Op::ManagerList, 1, ManagerListReply{ 9, 4, 3, { item } }));
+    CHECK(list
+          == hex("1180 0000 01000000 00 00000000 0900000000000000 04000000 03000000 0100"
+                 "06 6578653a2f62 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 01 67 0100 4c 0100 01 6e 0100 76 01 74"
+                 "0100000000000000 0200000000000000 01000000"));
+    CHECK(list.size() == kManagerListOverhead + encodedSize(item));
+    CHECK(encodedSize(item) == 1 + 6 + 16 + metadataSize("g", "L", { { "n", "v" } }, "t") + 8 + 8 + 4);
+    CHECK(metadataSize("g", "L", { { "n", "v" } }, "t") == 2 + 3 + 2 + 5 + 2);
+    auto l = decodeReply(list);
+    REQUIRE(l);
+    const auto &lr = std::get<ManagerListReply>(l->body);
+    CHECK(lr.epoch == 9);
+    CHECK(lr.total == 4);
+    CHECK(lr.next == 3);
+    REQUIRE(lr.items.size() == 1);
+    CHECK(lr.items[0].owner == "exe:/b");
+    CHECK(lr.items[0].policy == 1);
+    CHECK(lr.items[0].attributes[0].value == "v");
+    checkTruncations(list, decodeReply);
+    CHECK_FALSE(encodeReply(buffer(), Op::ManagerList, 1, ManagerListReply{ 0, 2, 3, {} })); // next beyond total
+    CHECK_FALSE(encodeReply(buffer(), Op::ManagerList, 1, ManagerListReply{ 0, 1, 1, { ManagerItem{} } })); // no owner
+    Bytes noOwner = list;
+    noOwner[kHeaderSize + 5 + 16 + 2] = 0; // owner length 0
+    CHECK_FALSE(decodeReply(noOwner));
+
+    // ManagerGet answers as Get, ManagerPut as Store, ManagerChange with a count.
+    CHECK(std::get<ManagerGetRequest>(roundTrip(ManagerGetRequest{ someId() })).id == someId());
+    auto g = decodeReply(keep(encoded(encodeReply(buffer(), Op::ManagerGet, 1, GetReply{ view("pw") }))));
+    REQUIRE(g);
+    CHECK(text(std::get<GetReply>(g->body).value) == "pw");
+    CHECK_FALSE(encodeReply(buffer(), Op::ManagerGet, 1, StoreReply{}));
+    auto c = decodeReply(encoded(encodeReply(buffer(), Op::ManagerChange, 1, ManagerChangeReply{ 7 })));
+    REQUIRE(c);
+    CHECK(std::get<ManagerChangeReply>(c->body).changed == 7);
+
+    // ManagerPut: a new entry (id zero) carries every field; a change at least one, only those named.
+    const ManagerPutRequest create{ {},           kPutAll,       "exe:/usr/bin/git",
+                                    "web",        "token",       { { "host", "x" } },
+                                    "text/plain", view("s3cret") };
+    const Bytes put = encoded(encodeRequest(buffer(), 1, create));
+    CHECK(put
+          == hex("1300 0000 01000000 00000000000000000000000000000000 1f"
+                 "10 6578653a2f7573722f62696e2f676974 03 776562 0500 746f6b656e 0100 04 686f7374 0100 78"
+                 "0a 746578742f706c61696e 06000000 733363726574"));
+    const auto p = std::get<ManagerPutRequest>(roundTrip(create));
+    CHECK(p.owner == "exe:/usr/bin/git");
+    CHECK(text(p.value) == "s3cret");
+    checkTruncations(put, decodeRequest);
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest({}, kPutLabel))); // new needs every field
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), 0))); // a change needs one
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), 0x20))); // unknown bit
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), kPutOwner, ""))); // empty owner
+    const std::string longOwner = "exe:/" + std::string(kMaxOwner, 'a');
+    CHECK_FALSE(encodeRequest(buffer(), 1, putRequest(someId(), kPutOwner, longOwner)));
+    const auto relabel = std::get<ManagerPutRequest>(roundTrip(putRequest(someId(), kPutLabel, {}, {}, "new")));
+    CHECK(relabel.mask == kPutLabel);
+    CHECK(relabel.label == "new");
+    CHECK(encoded(encodeRequest(buffer(), 1, putRequest(someId(), kPutCollection, {}, "g")))
+          == hex("1300 0000 01000000 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf 02 01 67"));
+    Bytes badMask = encoded(encodeRequest(buffer(), 1, putRequest(someId(), kPutCollection, {}, "g")));
+    badMask[kHeaderSize + 16] = 0;
+    CHECK_FALSE(decodeRequest(badMask));
+    Bytes newPartial = encoded(encodeRequest(buffer(), 1, putRequest(someId(), kPutCollection, {}, "g")));
+    std::fill_n(newPartial.begin() + kHeaderSize, 16, 0); // zero id with a partial mask
+    CHECK_FALSE(decodeRequest(newPartial));
+
+    // ManagerChange: action, the collection only for SetCollection, 1..1024 ids.
+    CHECK(encoded(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Unmark, {}, { someId() } }))
+          == hex("1400 0000 01000000 02 0100 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+    const Bytes move = encoded(
+            encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::SetCollection, "w", { someId() } }));
+    CHECK(move == hex("1400 0000 01000000 03 01 77 0100 a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+    const auto mv = std::get<ManagerChangeRequest>(
+            roundTrip(ManagerChangeRequest{ ManagerAction::SetCollection, "work", { someId(), SecretId{} } }));
+    CHECK(mv.collection == "work");
+    CHECK(mv.ids.size() == 2);
+    checkTruncations(move, decodeRequest);
+    CHECK_FALSE(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, {} }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, ManagerChangeRequest{ static_cast<ManagerAction>(4), {}, { someId() } }));
+    CHECK(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, std::vector<SecretId>(1024) }));
+    CHECK_FALSE(
+            encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, std::vector<SecretId>(1025) }));
+    Bytes zeroCount =
+            encoded(encodeRequest(buffer(), 1, ManagerChangeRequest{ ManagerAction::Delete, {}, { someId() } }));
+    zeroCount[kHeaderSize + 1] = 0;
+    CHECK_FALSE(decodeRequest(zeroCount));
+    Bytes action0 = zeroCount;
+    action0[kHeaderSize] = 0;
+    CHECK_FALSE(decodeRequest(action0));
+}
+
+TEST_CASE("The ManagerAccess prompt and its answer (a Consent)")
+{
+    const Bytes p = encoded(encodePrompt(buffer(), 3, ManagerAccessPrompt{ "/usr/bin/bsecret-manager" }));
+    Bytes expected = hex("0a02 0000 03000000 1800");
+    const std::string_view exe = "/usr/bin/bsecret-manager";
+    expected.insert(expected.end(), exe.begin(), exe.end());
+    CHECK(p == expected);
+    auto d = decodePrompt(p);
+    REQUIRE(d);
+    CHECK(std::get<ManagerAccessPrompt>(d->prompt).exe == "/usr/bin/bsecret-manager");
+    checkTruncations(p, decodePrompt);
+    CHECK_FALSE(takesSecret(kManagerAccessPrompt));
+    auto a = decodeAnswer(encoded(encodeAnswer(buffer(), kManagerAccessPrompt, 3, Consent::AllowOnce)));
+    REQUIRE(a);
+    CHECK(std::get<Consent>(a->answer) == Consent::AllowOnce);
+    CHECK_FALSE(encodeAnswer(buffer(), kManagerAccessPrompt, 3, Consent::AllowAlways)); // never offered here
+    CHECK_FALSE(encodeAnswer(buffer(), kManagerAccessPrompt, 3, UnlockAnswer{}));
+}
+
+TEST_CASE("CustodySet (handoff 10, stage 2): keep and new items, bytes, round trips, bounds")
+{
+    // Type 21; count u8; each item: type u16 — 0 keep + index u8, 2 card + slot u8 + label str8, 3/4/5 nothing.
+    const CustodySetRequest set{ { { kCustodyKeep, 1, 0, {} },
+                                   { kCustodyPiv, 0, 0x84, "work" },
+                                   { kCustodyKeep, 0, 0, {} },
+                                   { kCustodyPassphrase, 0, 0, {} } } };
+    CHECK(encoded(encodeRequest(buffer(), 1, set))
+          == hex("1500 0000 01000000 04 0000 01 0200 84 04 776f726b 0000 00 0400"));
+    const auto back = std::get<CustodySetRequest>(roundTrip(set));
+    REQUIRE(back.items.size() == 4);
+    CHECK(back.items[0].type == kCustodyKeep);
+    CHECK(back.items[0].index == 1);
+    CHECK(back.items[1].type == kCustodyPiv);
+    CHECK(back.items[1].slot == 0x84);
+    CHECK(back.items[1].label == "work");
+    CHECK(back.items[3].type == kCustodyPassphrase);
+    for (uint16_t type : { kCustodyTpm, kCustodyRecovery })
+        CHECK(std::get<CustodySetRequest>(roundTrip(CustodySetRequest{ { { type, 0, 0, {} } } })).items[0].type
+              == type);
+    checkTruncations(encoded(encodeRequest(buffer(), 1, set)), decodeRequest);
+
+    // Bounds: 1..16 items, an index below 16, a known custody type, a card label of at most 64 bytes.
+    CHECK_FALSE(encodeRequest(buffer(), 1, CustodySetRequest{}));
+    CHECK_FALSE(encodeRequest(buffer(), 1, CustodySetRequest{ std::vector<CustodyItem>(17) }));
+    CHECK(encodeRequest(buffer(), 1, CustodySetRequest{ std::vector<CustodyItem>(16) }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, CustodySetRequest{ { { kCustodyKeep, 16, 0, {} } } }));
+    CHECK_FALSE(encodeRequest(buffer(), 1, CustodySetRequest{ { { 1, 0, 0, {} } } })); // retired P-256
+    CHECK_FALSE(encodeRequest(buffer(), 1, CustodySetRequest{ { { 6, 0, 0, {} } } }));
+    const std::string label65(65, 'x');
+    CHECK_FALSE(encodeRequest(buffer(), 1, CustodySetRequest{ { { kCustodyPiv, 0, 0x82, label65 } } }));
+    CHECK(decodeRequest(hex("1500 0000 01000000 00")).error().code == Errc::Malformed); // no item
+    CHECK(decodeRequest(hex("1500 0000 01000000 01 0000 10")).error().code == Errc::Malformed); // index 16
+    CHECK(decodeRequest(hex("1500 0000 01000000 01 0100")).error().code == Errc::Malformed); // type 1
+    CHECK(decodeRequest(hex("1500 0000 01000000 01 0400 00")).error().code == Errc::Malformed); // trailing byte
+    Bytes many = hex("1500 0000 01000000 11");
+    for (int i = 0; i < 17; ++i)
+        many.insert(many.end(), { 0x05, 0x00 });
+    CHECK(decodeRequest(many).error().code == Errc::Malformed); // 17 items
+    Bytes long65 = hex("1500 0000 01000000 01 0200 82 41");
+    long65.insert(long65.end(), 65, 'x');
+    CHECK(decodeRequest(long65).error().code == Errc::Malformed);
+
+    // Its reply has no fields.
+    CHECK(encoded(encodeReply(buffer(), Op::CustodySet, 1, EmptyReply{})) == hex("1580 0000 01000000 00 00000000"));
+    CHECK_FALSE(encodeReply(buffer(), Op::CustodySet, 1, CardInfoReply{}));
+}
+
+TEST_CASE("CardInfo and Status's TPM flag: bytes, round trips, bounds")
+{
+    // The manager's ops, which the broker checks clean for the core's gate: 17..24 (stage 2's live run found 21 and 22
+    // left out of the broker's own range).
+    for (uint16_t op = 1; op <= 26; ++op)
+        CHECK(managerOp(static_cast<Op>(op)) == (op >= 17 && op <= 24));
+    CHECK(encoded(encodeRequest(buffer(), 2, CardInfoRequest{})) == hex("1600 0000 02000000"));
+    roundTrip(CardInfoRequest{});
+    CHECK(decodeRequest(hex("1600 0000 02000000 00")).error().code == Errc::Malformed);
+
+    // reader u8, present u8, PIN tries i16, PUK tries i16, management key alg u8 and default u8, then count u8 x
+    // (slot, alg, used-by).
+    const CardInfoReply full{ true,
+                              true,
+                              5,
+                              3,
+                              0x03,
+                              KeyDefault::Unknown,
+                              { { 0x9A, 0x14, kUsedBySsh }, { 0x83, 0x14, kUsedByVault }, { 0x84, 0x00, 0 } } };
+    const Bytes info = encoded(encodeReply(buffer(), Op::CardInfo, 2, full));
+    CHECK(info == hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 03 9a1402 831401 840000"));
+    auto d = decodeReply(info);
+    REQUIRE(d);
+    const auto &card = std::get<CardInfoReply>(d->body);
+    CHECK(card.reader);
+    CHECK(card.present);
+    CHECK(card.pinTries == 5);
+    CHECK(card.pukTries == 3);
+    CHECK(card.keyAlg == 0x03);
+    CHECK(card.keyDefault == KeyDefault::Unknown);
+    REQUIRE(card.cardSlots.size() == 3);
+    CHECK(card.cardSlots[0].usedBy == kUsedBySsh);
+    CHECK(card.cardSlots[1].usedBy == kUsedByVault);
+    CHECK(card.cardSlots[2].alg == 0);
+    checkTruncations(info, decodeReply);
+    CHECK(encoded(encodeReply(buffer(), Op::CardInfo, 2, d->body)) == info);
+    // Nothing known: no reader, unknown tries.
+    CHECK(encoded(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{}))
+          == hex("1680 0000 02000000 00 00000000 00 00 ffff ffff 00 02 00"));
+    auto withSlots = [&](std::vector<CardSlot> s) {
+        CardInfoReply r = full;
+        r.cardSlots = std::move(s);
+        return r;
+    };
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ false, true, -1, -1, 0, KeyDefault::No, {} }));
+    CHECK_FALSE(encodeReply(
+            buffer(), Op::CardInfo, 2,
+            CardInfoReply{ true, false, -1, -1, 0, KeyDefault::No, { { 0x83, 0x14, 0 } } })); // absent, a slot
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, true, -2, 3, 0, KeyDefault::No, {} }));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, true, 5, -2, 0, KeyDefault::No, {} }));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, CardInfoReply{ true, true, 5, 3, 0, KeyDefault{ 3 }, {} }));
+    for (const int slot : { 0x9B, 0x9F, 0x81, 0x96, 0x80 })
+        CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots({ { static_cast<uint8_t>(slot), 0, 0 } })));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots({ { 0x83, 0x14, 4 } }))); // an unknown user
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots({ { 0x83, 0x14, 1 }, { 0x83, 0x14, 1 } }))); // twice
+    std::vector<CardSlot> every{ { 0x9A, 0, 0 }, { 0x9C, 0, 0 }, { 0x9D, 0, 0 }, { 0x9E, 0, 0 } };
+    for (unsigned slot = 0x82; slot <= 0x95; ++slot)
+        every.push_back({ static_cast<uint8_t>(slot), 0x14, 3 });
+    CHECK(every.size() == kMaxCardSlots);
+    CHECK(encodeReply(buffer(), Op::CardInfo, 2, withSlots(every)));
+    every.push_back({ 0x82, 0, 0 });
+    CHECK_FALSE(encodeReply(buffer(), Op::CardInfo, 2, withSlots(every)));
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 02 00 ffff ffff 00 02 00"))); // reader 2
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 00 01 ffff ffff 00 02 00"))); // a card, no reader
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 00 ffff ffff 00 02 01 831400"))); // absent, a slot
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 feff ffff 00 02 00"))); // tries -2
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 03 00"))); // default 3
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 01 9b0300"))); // 9B
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 01 831404"))); // used-by 4
+    CHECK_FALSE(decodeReply(hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 02 831400 831400")));
+    Bytes many = hex("1680 0000 02000000 00 00000000 01 01 0500 0300 03 02 19");
+    for (int i = 0; i < 25; ++i)
+        many.insert(many.end(), { static_cast<uint8_t>(0x82 + i % 20), 0x14, 0x00 });
+    CHECK_FALSE(decodeReply(many));
+
+    // Status ends with tpm u8 after sso.
+    const Bytes status = encoded(encodeReply(buffer(), Op::Status, 1, StatusReply{ true, {}, false, true }));
+    CHECK(status == hex("0180 0000 01000000 00 00000000 01 00 00 01"));
+    auto s = decodeReply(status);
+    REQUIRE(s);
+    CHECK(std::get<StatusReply>(s->body).tpm);
+    Bytes bad = status;
+    bad.back() = 2;
+    CHECK_FALSE(decodeReply(bad));
+    checkTruncations(status, decodeReply);
+}
+
+TEST_CASE("ConfirmCustody and RecoveryChoice prompts and their answers")
+{
+    // 0x020C: exe str16, rotate u8, count u8 (1..32) x (change u8 1..3, custody u16, label str8).
+    const ConfirmCustodyPrompt confirm{
+        "/m",
+        true,
+        { { CustodyChange::Kept, 2, "work" }, { CustodyChange::Added, 5, {} }, { CustodyChange::Removed, 4, {} } }
+    };
+    const Bytes p = encoded(encodePrompt(buffer(), 4, confirm));
+    CHECK(p == hex("0c02 0000 04000000 0200 2f6d 01 03 01 0200 04 776f726b 02 0500 00 03 0400 00"));
+    auto d = decodePrompt(p);
+    REQUIRE(d);
+    const auto &c = std::get<ConfirmCustodyPrompt>(d->prompt);
+    CHECK(c.exe == "/m");
+    CHECK(c.rotate);
+    REQUIRE(c.lines.size() == 3);
+    CHECK(c.lines[0].change == CustodyChange::Kept);
+    CHECK(c.lines[0].label == "work");
+    CHECK(c.lines[2].change == CustodyChange::Removed);
+    CHECK(c.lines[2].custody == 4);
+    checkTruncations(p, decodePrompt);
+    CHECK(encoded(encodePrompt(buffer(), 4, d->prompt)) == p);
+    CHECK_FALSE(encodePrompt(buffer(), 4, ConfirmCustodyPrompt{ "/m", false, {} }));
+    CHECK_FALSE(encodePrompt(buffer(), 4, ConfirmCustodyPrompt{ "/m", false, std::vector<CustodyLine>(33) }));
+    CHECK(encodePrompt(buffer(), 4, ConfirmCustodyPrompt{ "/m", false, std::vector<CustodyLine>(32) }));
+    CHECK_FALSE(encodePrompt(buffer(), 4, ConfirmCustodyPrompt{ "/m", false, { { CustodyChange{ 4 }, 2, {} } } }));
+    CHECK_FALSE(encodePrompt(buffer(), 4, ConfirmCustodyPrompt{ "/m", false, { { CustodyChange{ 0 }, 2, {} } } }));
+    CHECK_FALSE(decodePrompt(hex("0c02 0000 04000000 0000 02 01 01 0200 00"))); // rotate 2
+    CHECK_FALSE(decodePrompt(hex("0c02 0000 04000000 0000 00 00"))); // no line
+    CHECK_FALSE(decodePrompt(hex("0c02 0000 04000000 0000 00 01 04 0200 00"))); // change 4
+    Bytes lines33 = hex("0c02 0000 04000000 0000 00 21");
+    for (int i = 0; i < 33; ++i)
+        lines33.insert(lines33.end(), { 0x01, 0x05, 0x00, 0x00 });
+    CHECK_FALSE(decodePrompt(lines33));
+    CHECK_FALSE(takesSecret(kConfirmCustodyPrompt));
+    auto yes = decodeAnswer(encoded(encodeAnswer(buffer(), kConfirmCustodyPrompt, 4, Consent::AllowOnce)));
+    REQUIRE(yes);
+    CHECK(std::get<Consent>(yes->answer) == Consent::AllowOnce);
+    CHECK_FALSE(encodeAnswer(buffer(), kConfirmCustodyPrompt, 4, Consent::AllowAlways));
+
+    // 0x020D: again u8. Answered as a secret: 0 cancelled; 1 + u8 length (0..64): empty = a new key, else the key.
+    const Bytes r = encoded(encodePrompt(buffer(), 5, RecoveryChoicePrompt{ true }));
+    CHECK(r == hex("0d02 0000 05000000 01"));
+    auto rd = decodePrompt(r);
+    REQUIRE(rd);
+    CHECK(std::get<RecoveryChoicePrompt>(rd->prompt).again);
+    CHECK_FALSE(std::get<RecoveryChoicePrompt>(decodePrompt(hex("0d02 0000 05000000 00"))->prompt).again);
+    CHECK_FALSE(decodePrompt(hex("0d02 0000 05000000 02")));
+    checkTruncations(r, decodePrompt);
+    CHECK(takesSecret(kRecoveryChoicePrompt));
+    const Bytes fresh = encoded(encodeAnswer(buffer(), kRecoveryChoicePrompt, 5, UnlockAnswer{ false, {} }));
+    CHECK(fresh == hex("0d82 0000 05000000 00 00000000 01 00"));
+    auto f = decodeAnswer(fresh);
+    REQUIRE(f);
+    CHECK_FALSE(std::get<UnlockAnswer>(f->answer).cancelled);
+    CHECK(std::get<UnlockAnswer>(f->answer).pin.empty());
+    const Bytes typed = encoded(encodeAnswer(buffer(), kRecoveryChoicePrompt, 5, UnlockAnswer{ false, view("AB") }));
+    CHECK(typed == hex("0d82 0000 05000000 00 00000000 01 02 4142"));
+    CHECK(encoded(encodeAnswer(buffer(), kRecoveryChoicePrompt, 5, UnlockAnswer{}))
+          == hex("0d82 0000 05000000 00 00000000 00"));
+    const std::string long65(65, 'A');
+    CHECK_FALSE(encodeAnswer(buffer(), kRecoveryChoicePrompt, 5, UnlockAnswer{ false, view(long65) }));
+    CHECK_FALSE(encodeAnswer(buffer(), kRecoveryChoicePrompt, 5, Consent::AllowOnce));
+    Bytes over = hex("0d82 0000 05000000 00 00000000 01 41");
+    over.insert(over.end(), 65, 'A');
+    CHECK_FALSE(decodeAnswer(over));
+    // Unlock still takes no empty answer.
+    CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 5, UnlockAnswer{ false, {} }));
+}
+
+TEST_CASE("CardPin and CardGenerate: bytes, round trips, bounds")
+{
+    // 23 CardPin: action u8, 1..3; no reply fields.
+    CHECK(encoded(encodeRequest(buffer(), 3, CardPinRequest{ CardAction::ChangePuk })) == hex("1700 0000 03000000 02"));
+    for (const CardAction a : { CardAction::ChangePin, CardAction::ChangePuk, CardAction::UnblockPin })
+        CHECK(std::get<CardPinRequest>(roundTrip(CardPinRequest{ a })).action == a);
+    CHECK_FALSE(encodeRequest(buffer(), 3, CardPinRequest{ CardAction::Generate })); // the prompt's only
+    CHECK_FALSE(encodeRequest(buffer(), 3, CardPinRequest{ CardAction{ 0 } }));
+    for (const char *bad :
+         { "1700 0000 03000000 00", "1700 0000 03000000 04", "1700 0000 03000000", "1700 0000 03000000 0101" })
+        CHECK(decodeRequest(hex(bad)).error().code == Errc::Malformed);
+    CHECK(encoded(encodeReply(buffer(), Op::CardPin, 3, EmptyReply{})) == hex("1780 0000 03000000 00 00000000"));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardPin, 3, CardInfoReply{}));
+    // A refusal with the tries left (PinRefused 11, detail 4).
+    CHECK(encoded(encodeError(buffer(), Op::CardPin, 3, { Errc::PinRefused, 4 }))
+          == hex("1780 0000 03000000 0b 04000000"));
+
+    // 24 CardGenerate: slot u8, any (the core refuses all but the retired slots); the reply is the 97-byte point.
+    CHECK(encoded(encodeRequest(buffer(), 4, CardGenerateRequest{ 0x84 })) == hex("1800 0000 04000000 84"));
+    CHECK(std::get<CardGenerateRequest>(roundTrip(CardGenerateRequest{ 0x9A })).slot == 0x9A);
+    CHECK(decodeRequest(hex("1800 0000 04000000")).error().code == Errc::Malformed);
+    CHECK(decodeRequest(hex("1800 0000 04000000 8400")).error().code == Errc::Malformed);
+    CardGenerateReply made;
+    made.point.fill(0x33);
+    made.point[0] = 0x04;
+    const Bytes point = encoded(encodeReply(buffer(), Op::CardGenerate, 4, made));
+    CHECK(point.size() == kHeaderSize + 5 + kP384Point);
+    CHECK(Bytes(point.begin(), point.begin() + 14) == hex("1880 0000 04000000 00 00000000 04"));
+    auto d = decodeReply(point);
+    REQUIRE(d);
+    CHECK(std::get<CardGenerateReply>(d->body).point == made.point);
+    checkTruncations(point, decodeReply);
+    Bytes longer = point;
+    longer.push_back(0);
+    CHECK_FALSE(decodeReply(longer));
+    Bytes compressed = point;
+    compressed[kHeaderSize + 5] = 0x02;
+    CHECK_FALSE(decodeReply(compressed));
+    made.point[0] = 0x02;
+    CHECK_FALSE(encodeReply(buffer(), Op::CardGenerate, 4, made));
+    CHECK_FALSE(encodeReply(buffer(), Op::CardGenerate, 4, EmptyReply{}));
+}
+
+TEST_CASE("CardSecret prompt (0x020B) and its answer")
+{
+    // exe str16, action u8 (1..4), what u8 (1..5), tries i16, slot u8, alg u8.
+    const CardSecretPrompt pin{ "/m", CardAction::ChangePin, CardSecret::Pin, 5, 0, 0 };
+    const Bytes p = encoded(encodePrompt(buffer(), 6, pin));
+    CHECK(p == hex("0b02 0000 06000000 0200 2f6d 01 01 0500 00 00"));
+    auto d = decodePrompt(p);
+    REQUIRE(d);
+    const auto &c = std::get<CardSecretPrompt>(d->prompt);
+    CHECK(c.exe == "/m");
+    CHECK(c.action == CardAction::ChangePin);
+    CHECK(c.what == CardSecret::Pin);
+    CHECK(c.tries == 5);
+    checkTruncations(p, decodePrompt);
+    CHECK(encoded(encodePrompt(buffer(), 6, d->prompt)) == p);
+    const CardSecretPrompt key{ "/m", CardAction::Generate, CardSecret::ManagementKey, -1, 0x84, 0x03 };
+    const Bytes k = encoded(encodePrompt(buffer(), 7, key));
+    CHECK(k == hex("0b02 0000 07000000 0200 2f6d 04 05 ffff 84 03"));
+    CHECK(std::get<CardSecretPrompt>(decodePrompt(k)->prompt).slot == 0x84);
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction{ 0 }, CardSecret::Pin, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction{ 5 }, CardSecret::Pin, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction::ChangePin, CardSecret{ 0 }, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction::ChangePin, CardSecret{ 6 }, 5, 0, 0 }));
+    CHECK_FALSE(encodePrompt(buffer(), 6, CardSecretPrompt{ "/m", CardAction::ChangePin, CardSecret::Pin, -2, 0, 0 }));
+    for (const char *bad :
+         { "0b02 0000 06000000 0200 2f6d 00 01 0500 00 00", "0b02 0000 06000000 0200 2f6d 05 01 0500 00 00",
+           "0b02 0000 06000000 0200 2f6d 01 00 0500 00 00", "0b02 0000 06000000 0200 2f6d 01 06 0500 00 00",
+           "0b02 0000 06000000 0200 2f6d 01 01 feff 00 00", "0b02 0000 06000000 0200 2f6d 01 01 0500 00 00 00" })
+        CHECK_FALSE(decodePrompt(hex(bad)));
+
+    // Answered as a secret: cancelled, or 1..64 bytes (a PIN, a PUK, the management key's 32..64 hex digits).
+    CHECK(takesSecret(kCardSecretPrompt));
+    const std::string hexKey(64, 'a');
+    const Bytes a = encoded(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{ false, view(hexKey) }));
+    auto answer = decodeAnswer(a);
+    REQUIRE(answer);
+    CHECK(text(std::get<UnlockAnswer>(answer->answer).pin) == hexKey);
+    CHECK(encoded(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{}))
+          == hex("0b82 0000 07000000 00 00000000 00"));
+    CHECK_FALSE(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{ false, {} })); // never empty
+    const std::string long65(65, 'a');
+    CHECK_FALSE(encodeAnswer(buffer(), kCardSecretPrompt, 7, UnlockAnswer{ false, view(long65) }));
+    CHECK_FALSE(encodeAnswer(buffer(), kCardSecretPrompt, 7, Consent::AllowOnce));
+    CHECK_FALSE(decodeAnswer(hex("0b82 0000 07000000 00 00000000 01 00")));
 }

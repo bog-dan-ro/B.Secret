@@ -492,3 +492,86 @@ TEST_CASE("Opened with the card: the unlock's PIN signs, with no PIN prompt")
     CHECK(seen[0].untilLock);
     CHECK(card.verifies == 2); // the unlock's and the signature's
 }
+
+TEST_CASE("The card's custody removed (a new master) while the card opened the vault: its PIN still signs, and taking "
+          "the card out still locks")
+{
+    FakeCard card;
+    Rig rig(false, &card);
+    vault::Vault v = vault::newVault();
+    piv::SlotKey key{ 0x82, vault::kAlgP384, card.kmPoint };
+    auto onCard = piv::wrap(key, view("card"), v.id, test::key(rig.vault.master));
+    auto recovery = custody::recoveryRecipient(rig.vault.recoveryKey.span(), v.id, test::key(rig.vault.master));
+    REQUIRE(onCard);
+    REQUIRE(recovery);
+    v.recipients.push_back(std::move(*onCard));
+    v.recipients.push_back(std::move(*recovery));
+    auto bytes = vault::writeVault(v, test::key(rig.vault.master));
+    REQUIRE(bytes);
+    REQUIRE(vault::writeVaultFile(rig.vault.dir, *bytes));
+    rig.bqs->answer({ pin("123456") });
+    REQUIRE_FALSE(rig.call(UnlockRequest{}).status);
+    REQUIRE(rig.core->watchingCard());
+
+    // The manager removes the card's custody: ManagerAccess, ConfirmCustody, the recovery key retyped.
+    const Who manager{
+        "exe:/usr/bin/bsecret-manager", "/usr/bin/bsecret-manager", geteuid(), {}, {}, 0x4d49, identity::Clean::Yes
+    };
+    rig.bqs->launched(0x4d49, std::string(kManagerExe));
+    rig.bqs->answer({ consent(Consent::AllowOnce), consent(Consent::AllowOnce), pin(rig.vault.recoveryText) });
+    REQUIRE_FALSE(rig.call(CustodySetRequest{ { { kCustodyKeep, 1, 0, {} } } }, manager).status);
+    CHECK(rig.core->watchingCard()); // opened by the card: still watched until the next lock
+
+    rig.bqs->clear();
+    const Login login(card);
+    rig.bqs->answer({ consent(Consent::AllowOnce) });
+    checkSignature(rig.call(login.request(), kSsh), login, card);
+    const auto seen = rig.bqs->seen(1);
+    REQUIRE(seen.size() == 1);
+    CHECK_FALSE(seen[0].askPin); // the unlock's PIN, still kept
+
+    card.present = false;
+    rig.core->checkCard();
+    CHECK(rig.core->locked());
+}
+
+TEST_CASE("The PIN changed from the manager while the card opened the vault: the kept copy follows, no PIN asked")
+{
+    FakeCard card;
+    Rig rig(false, &card);
+    vault::Vault v = vault::newVault();
+    piv::SlotKey key{ 0x82, vault::kAlgP384, card.kmPoint };
+    auto onCard = piv::wrap(key, view("card"), v.id, test::key(rig.vault.master));
+    REQUIRE(onCard);
+    v.recipients.push_back(std::move(*onCard));
+    auto bytes = vault::writeVault(v, test::key(rig.vault.master));
+    REQUIRE(bytes);
+    REQUIRE(vault::writeVaultFile(rig.vault.dir, *bytes));
+    rig.bqs->answer({ pin("123456") });
+    REQUIRE_FALSE(rig.call(UnlockRequest{}).status);
+
+    const Who manager{
+        "exe:/usr/bin/bsecret-manager", "/usr/bin/bsecret-manager", geteuid(), {}, {}, 0x4d4b, identity::Clean::Yes
+    };
+    rig.bqs->launched(0x4d4b, std::string(kManagerExe));
+    rig.bqs->answer({ pin("123456"), pin("97531864") }); // CardSecret: the current PIN, the new one
+    REQUIRE_FALSE(rig.call(CardPinRequest{ CardAction::ChangePin }, manager).status);
+    REQUIRE(card.pin == "97531864");
+
+    rig.bqs->clear();
+    const Login login(card);
+    rig.bqs->answer({ consent(Consent::AllowOnce) });
+    checkSignature(rig.call(login.request(), kSsh), login, card);
+    const auto seen = rig.bqs->seen(1);
+    REQUIRE(seen.size() == 1);
+    CHECK_FALSE(seen[0].askPin); // the kept PIN is the new one
+    CHECK(card.tries == FakeCard::kMaxTries); // never tried with the old one
+
+    // The PUK changed: the kept PIN stays as it is.
+    rig.bqs->answer({ pin("12345678"), pin("86420975") });
+    REQUIRE_FALSE(rig.call(CardPinRequest{ CardAction::ChangePuk }, manager).status);
+    rig.bqs->clear();
+    rig.bqs->answer({ consent(Consent::AllowOnce) });
+    checkSignature(rig.call(login.request(), kSsh), login, card);
+    CHECK_FALSE(rig.bqs->seen(1)[0].askPin);
+}

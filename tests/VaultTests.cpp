@@ -400,3 +400,36 @@ TEST_CASE("lockVault creates missing parents 0700 (a fresh account has no ~/.loc
     }
     std::filesystem::remove_all(root);
 }
+
+TEST_CASE("A new master (rotation): every data key wrapped again, records unchanged; the old master opens nothing")
+{
+    Fixture f;
+    const SecureBuffer next = secure(kMasterSize, 0x6e);
+    const std::vector<Entry> before = f.vault.entries;
+    REQUIRE(rewrapKeys(f.vault, key(f.master), key(next)));
+    REQUIRE(f.vault.entries.size() == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(f.vault.entries[i].record == before[i].record); // the value's encryption is untouched
+        CHECK(f.vault.entries[i].wrappedKey != before[i].wrappedKey);
+        CHECK(f.vault.entries[i].recordVersion == before[i].recordVersion);
+    }
+    auto a = getSecret(f.vault, key(next), view("exe:/usr/bin/ksshaskpass"), f.a);
+    REQUIRE(a);
+    CHECK(value(*a) == "hunter2");
+    CHECK(getSecret(f.vault, key(f.master), view("exe:/usr/bin/ksshaskpass"), f.a).error().code == Errc::AuthFailed);
+
+    // Written under the new master, the file opens with it and not with the old one.
+    auto bytes = writeVault(f.vault, key(next));
+    REQUIRE(bytes);
+    CHECK(openVault(*bytes, key(f.master)).error().code == Errc::AuthFailed);
+    auto opened = openVault(*bytes, key(next));
+    REQUIRE(opened);
+    auto b = getSecret(*opened, key(next), view("exe:/usr/bin/other"), f.b);
+    REQUIRE(b);
+    CHECK(value(*b) == "s3cret-token");
+
+    // A wrong "from" changes nothing.
+    const std::vector<Entry> now = f.vault.entries;
+    CHECK(rewrapKeys(f.vault, key(f.master), key(next)).error().code == Errc::AuthFailed);
+    CHECK(f.vault.entries.front().wrappedKey == now.front().wrappedKey);
+}

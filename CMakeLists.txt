@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.31)
 
-project(BSecret VERSION 0.2.0 DESCRIPTION "Hardened secret manager for B.QS" LANGUAGES CXX)
+project(BSecret VERSION 0.3.0 DESCRIPTION "Hardened secret manager for B.QS" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,7 @@ endif()
 
 option(BSECRET_BUILD_TESTS "Build the unit tests" ON)
 option(BSECRET_FUZZ "Build the libFuzzer targets (clang, host only)" OFF)
+option(BSECRET_WITH_MANAGER "Build bsecret-manager, the Qt Widgets manager (handoff 10)" ON)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(BSecretSanitizers)

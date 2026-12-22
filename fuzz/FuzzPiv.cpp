@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // libFuzzer target for what a malicious or broken card answers (docs/hardening.md): a transport that
 // hands out fuzzer-chosen responses (u16 big-endian length || bytes, each), whatever the command, to
-// readSlotKey, pinTries and unwrap (the recorded test card's slot 83 recipient, PIN 123456), so the
-// 61xx GET RESPONSE chaining, the TLV walk, GET METADATA and the GENERAL AUTHENTICATE answer run on
-// them. Seeds: the responses of tests/apdu/slot83-p384-roundtrip.txt (bsecret-fuzz-seeds).
+// readSlotKey, pinTries and unwrap (the recorded test card's slot 83 recipient, PIN 123456), and the manager's card
+// operations — cardState, pukTries, changePin, generate (the factory 3DES management key) — so the 61xx GET RESPONSE
+// chaining, the TLV walk, GET METADATA, the counters, the 9B witness and proof and the GENERATE answer run on them.
+// Seeds: the responses of every recorded session in tests/apdu/ (bsecret-fuzz-seeds).
 #include "custody/piv/Piv.hpp"
 
 #include <algorithm>
@@ -68,5 +69,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     (void)piv::readSlotKey(card, 0x83);
     (void)piv::pinTries(card);
     (void)piv::unwrap(card, kPin, 5, recipient, id);
+    (void)piv::cardState(card);
+    (void)piv::pukTries(card);
+    static constexpr uint8_t kNew[] = { '2', '4', '6', '8', '1', '3', '5', '7' };
+    (void)piv::changePin(card, piv::PinChange::Pin, kPin, kNew, 5);
+    (void)piv::changePin(card, piv::PinChange::Unblock, kNew, kPin, 3);
+    static constexpr uint8_t kKey[] = { 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+    static constexpr uint8_t kChallenge[] = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
+    (void)piv::generate(card, 0x85, piv::kAlg3Des, kKey, kChallenge);
     return 0;
 }

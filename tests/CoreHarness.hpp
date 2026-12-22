@@ -18,6 +18,7 @@
 #include <optional>
 #include <sys/socket.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 namespace bsecret::test {
@@ -57,6 +58,13 @@ struct Seen
     bool askPin = false, untilLock = false;
     bool always = false; // Consent: "always for this program" offered
     uint64_t inode = 0; // Launch: the process asked about
+    // ConfirmCustody: whether a new master is made, and each line (change, custody, label); RecoveryChoice: again.
+    bool rotate = false, again = false;
+    std::vector<std::tuple<CustodyChange, uint16_t, std::string>> lines;
+    // CardSecret: the operation, the value asked for, the slot and the management key's algorithm (exe and tries above).
+    CardAction action = CardAction::ChangePin;
+    CardSecret what = CardSecret::Pin;
+    uint8_t slot = 0, alg = 0;
 };
 struct Scripted
 {
@@ -157,8 +165,23 @@ private:
                             s.always = p.always;
                         } else if constexpr (std::is_same_v<T, LaunchQuery>) {
                             s.inode = p.inode;
-                        } else if constexpr (std::is_same_v<T, ConfirmSsoPrompt>) {
+                        } else if constexpr (std::is_same_v<T, ConfirmSsoPrompt>
+                                             || std::is_same_v<T, ManagerAccessPrompt>) {
                             s.exe = p.exe;
+                        } else if constexpr (std::is_same_v<T, ConfirmCustodyPrompt>) {
+                            s.exe = p.exe;
+                            s.rotate = p.rotate;
+                            for (const CustodyLine &l : p.lines)
+                                s.lines.emplace_back(l.change, l.custody, std::string(l.label));
+                        } else if constexpr (std::is_same_v<T, RecoveryChoicePrompt>) {
+                            s.again = p.again;
+                        } else if constexpr (std::is_same_v<T, CardSecretPrompt>) {
+                            s.exe = p.exe;
+                            s.action = p.action;
+                            s.what = p.what;
+                            s.tries = p.tries;
+                            s.slot = p.slot;
+                            s.alg = p.alg;
                         } else if constexpr (std::is_same_v<T, StateNote>) {
                             s.locked = p.locked;
                         } else if constexpr (std::is_same_v<T, ConfirmEnrolPrompt>) {

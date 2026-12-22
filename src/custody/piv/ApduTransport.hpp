@@ -14,7 +14,8 @@ class ApduTransport
 public:
     virtual ~ApduTransport() = default;
 
-    // Connects and begins a transaction: until close() no other PC/SC client's APDU reaches the card.
+    // Connects and begins a transaction: until close() no other PC/SC client's APDU reaches the card. NotFound when
+    // there is no reader; another error when there is one without a card, or it cannot be reached.
     virtual Result<void> open() = 0;
     // One command APDU; writes the response (data || SW1 SW2) into response and returns its length.
     virtual Result<size_t> transmit(ByteView command, std::span<uint8_t> response) = 0;

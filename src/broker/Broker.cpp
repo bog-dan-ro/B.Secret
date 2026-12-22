@@ -233,8 +233,10 @@ void Broker::read(Client &c)
                           { c.parentExe, c.parentName },
                           { c.grandparentExe, c.grandparentName },
                           c.inode };
-        // Single sign-on (docs/sso.md): checked at every release, now, not at connect.
-        if (std::holds_alternative<proto::GetRequest>(request->request))
+        // Single sign-on (docs/sso.md): checked at every release, now, not at connect; and at every manager
+        // operation, whose gate is the same check (docs/manager.md).
+        const auto op = proto::opOf(request->request);
+        if (op == proto::Op::Get || proto::managerOp(op))
             peer.sso = identity::cleanCheck(c.pidfd.get(), static_cast<pid_t>(c.pid));
         if (auto forward = proto::encodeForward(m_tx, { c.id, peer, message })) {
             toCore(*forward);

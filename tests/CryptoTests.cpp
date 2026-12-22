@@ -154,3 +154,43 @@ TEST_CASE("P-384 ephemeral ECDH: with the generator as peer, the secret is the e
     off[96] ^= 1;
     CHECK_FALSE(p384Ephemeral(point(off), eph1, s1));
 }
+
+TEST_CASE("One block of 3DES (SP 800-67 example) and AES (FIPS-197 C.1-C.3); wrong sizes refused")
+{
+    std::array<uint8_t, 8> d8;
+    std::array<uint8_t, 16> d16;
+    const Bytes tdesKey = hex("0123456789abcdef23456789abcdef01456789abcdef0123");
+    REQUIRE(crypto::blockCipher(crypto::BlockCipher::TripleDes, true, tdesKey, view("The qufc"), d8));
+    CHECK(Bytes(d8.begin(), d8.end()) == hex("a826fd8ce53b855f"));
+    std::array<uint8_t, 8> back;
+    REQUIRE(crypto::blockCipher(crypto::BlockCipher::TripleDes, false, tdesKey, d8, back));
+    CHECK(text(back) == "The qufc");
+    // PivApplet's factory management key (K1 = K2 = K3): accepted, and single DES in effect.
+    const Bytes factory = hex("010203040506070801020304050607080102030405060708");
+    REQUIRE(crypto::blockCipher(crypto::BlockCipher::TripleDes, true, factory, Bytes(8, 0), d8));
+    CHECK(Bytes(d8.begin(), d8.end()) == hex("b073dc3fb209536d"));
+
+    const Bytes plain = hex("00112233445566778899aabbccddeeff");
+    const Bytes key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    struct Case
+    {
+        size_t keySize;
+        const char *cipher;
+    };
+    for (const Case c :
+         { Case{ 16, "69c4e0d86a7b0430d8cdb78070b4c55a" }, Case{ 24, "dda97ca4864cdfe06eaf70a0ec0d7191" },
+           Case{ 32, "8ea2b7ca516745bfeafc49904b496089" } }) {
+        const ByteView k = ByteView(key).first(c.keySize);
+        REQUIRE(crypto::blockCipher(crypto::BlockCipher::Aes, true, k, plain, d16));
+        CHECK(Bytes(d16.begin(), d16.end()) == hex(c.cipher));
+        std::array<uint8_t, 16> again;
+        REQUIRE(crypto::blockCipher(crypto::BlockCipher::Aes, false, k, d16, again));
+        CHECK(Bytes(again.begin(), again.end()) == plain);
+    }
+    CHECK(crypto::blockSize(crypto::BlockCipher::TripleDes) == 8);
+    CHECK(crypto::blockSize(crypto::BlockCipher::Aes) == 16);
+    CHECK_FALSE(crypto::blockCipher(crypto::BlockCipher::TripleDes, true, ByteView(key).first(16), Bytes(8, 0), d8));
+    CHECK_FALSE(crypto::blockCipher(crypto::BlockCipher::TripleDes, true, factory, Bytes(16, 0), d16)); // one block
+    CHECK_FALSE(crypto::blockCipher(crypto::BlockCipher::Aes, true, ByteView(key).first(20), plain, d16));
+    CHECK_FALSE(crypto::blockCipher(crypto::BlockCipher::Aes, true, ByteView(key).first(16), Bytes(8, 0), d8));
+}

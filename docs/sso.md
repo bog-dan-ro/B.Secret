@@ -25,7 +25,8 @@ A secret's entry carries a policy bit, "always for this program". The consent pr
 **Always for this program**, only when single sign-on is on and this very request passes every check below —
 so the choice means "silently next time, when started this way". It releases the secret and sets the bit.
 `Store` with replace keeps the mark of the entry it replaces (libsecret saves a changed password that way);
-`Update` keeps it. Taking a mark away comes with the manager (phase 7).
+`Update` keeps it. The manager takes a mark away ("Ask again", [manager.md](manager.md)); a new owner given to an entry
+there clears it too.
 
 ## When a release is silent
 

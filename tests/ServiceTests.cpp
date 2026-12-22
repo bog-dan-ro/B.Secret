@@ -83,7 +83,9 @@ TEST_CASE("bsecret-core starts bsecretd: socket in a 0700 directory, Status answ
     REQUIRE_FALSE(r.status);
     const auto &status = std::get<StatusReply>(r.body);
     CHECK(status.locked);
-    CHECK(status.custodies == std::vector<uint16_t>{ vault::kTypeRecovery, vault::kTypePassphrase });
+    REQUIRE(status.custodies.size() == 2);
+    CHECK(status.custodies[0].type == vault::kTypeRecovery);
+    CHECK(status.custodies[1].type == vault::kTypePassphrase);
     CHECK(s.bqs->seen().empty());
 }
 

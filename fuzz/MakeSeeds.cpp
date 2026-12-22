@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -63,7 +64,7 @@ bool protoSeeds(const std::string &dir)
                  SearchRequest{ "login", attrs }, GetRequest{ id }, DeleteRequest{ id },
                  HmacRequest{ id, view("data") }, DeriveRequest{ id, view("info"), 32 }, LockRequest{} })
         ok &= add(encodeRequest(buf, 1, r));
-    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 1, 3 } }));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { { 2, 0x83, "card" }, { 3, 0, {} } } }));
     ok &= add(encodeReply(buf, Op::Store, 1, StoreReply{ id }));
     ok &= add(encodeReply(buf, Op::Search, 1, SearchReply{ { item, item } }));
     ok &= add(encodeReply(buf, Op::Get, 1, GetReply{ view("value") }));
@@ -143,7 +144,7 @@ bool protoSeeds(const std::string &dir)
     // Single sign-on: the switch, the Status flag, the peer's check, B.QS's launch record, "always".
     ok &= add(encodeRequest(buf, 1, SsoRequest{ true }));
     ok &= add(encodeReply(buf, Op::Sso, 1, EmptyReply{}));
-    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { 2, 5 }, true }));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ false, { { 2, 0x82, {} }, { 5, 0, {} } }, true }));
     {
         const Bytes launched = { 'e', 'x', 'e', ':', '/', 'u', 's', 'r', '/', 'b', 'i', 'n', '/', 'b' };
         const Bytes get = { 4, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
@@ -156,6 +157,76 @@ bool protoSeeds(const std::string &dir)
     ok &= add(encodePrompt(buf, 10, ConfirmSsoPrompt{ "/usr/bin/bsecret" }));
     ok &= add(encodePrompt(buf, 11, ConsentPrompt{ "/usr/bin/balsa", "mail", 4, true }));
     ok &= add(encodeAnswer(buf, kConsentPrompt, 11, Consent::AllowAlways));
+    // The manager (handoff 10): its four ops, their replies, and B.QS's ManagerAccess prompt.
+    {
+        const SecretId mid{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        const Attributes mattrs{ { "host", "example" } };
+        ok &= add(encodeRequest(buf, 1, ManagerListRequest{ 0 }));
+        ok &= add(encodeRequest(buf, 1, ManagerGetRequest{ mid }));
+        ok &= add(encodeRequest(
+                buf, 1,
+                ManagerPutRequest{
+                        {}, kPutAll, "exe:/usr/bin/git", "web", "token", mattrs, "text/plain", view("value") }));
+        ok &= add(encodeRequest(
+                buf, 1, ManagerPutRequest{ mid, kPutLabel | kPutOwner, "exe:/usr/bin/b", {}, "l", {}, {}, {} }));
+        ok &= add(encodeRequest(buf, 1, ManagerChangeRequest{ ManagerAction::SetCollection, "work", { mid, mid } }));
+        ok &= add(encodeRequest(buf, 1, ManagerChangeRequest{ ManagerAction::Delete, {}, { mid } }));
+        const ManagerItem mitem{ "exe:/usr/bin/b", mid, "login", "mail", mattrs, "text/plain", 1, 2, 1 };
+        ok &= add(encodeReply(buf, Op::ManagerList, 1, ManagerListReply{ 5, 3, 2, { mitem, mitem } }));
+        ok &= add(encodeReply(buf, Op::ManagerGet, 1, GetReply{ view("value") }));
+        ok &= add(encodeReply(buf, Op::ManagerPut, 1, StoreReply{ mid }));
+        ok &= add(encodeReply(buf, Op::ManagerChange, 1, ManagerChangeReply{ 2 }));
+        ok &= add(encodePrompt(buf, 12, ManagerAccessPrompt{ "/usr/bin/bsecret-manager" }));
+        ok &= add(encodeAnswer(buf, kManagerAccessPrompt, 12, Consent::AllowOnce));
+    }
+    // The custodies (handoff 10, stage 2): CustodySet, CardInfo, Status's TPM flag, ConfirmCustody, RecoveryChoice.
+    ok &= add(encodeRequest(buf, 1,
+                            CustodySetRequest{ { { kCustodyKeep, 1, 0, {} },
+                                                 { kCustodyPiv, 0, 0x84, "work" },
+                                                 { kCustodyTpm, 0, 0, {} },
+                                                 { kCustodyPassphrase, 0, 0, {} },
+                                                 { kCustodyRecovery, 0, 0, {} } } }));
+    ok &= add(encodeReply(buf, Op::CustodySet, 1, EmptyReply{}));
+    ok &= add(encodeRequest(buf, 1, CardInfoRequest{}));
+    ok &= add(encodeReply(
+            buf, Op::CardInfo, 1,
+            CardInfoReply{
+                    true,
+                    true,
+                    5,
+                    3,
+                    0x03,
+                    KeyDefault::Unknown,
+                    { { 0x9A, 0x14, kUsedBySsh }, { 0x82, 0x11, 0 }, { 0x83, 0x14, kUsedByVault }, { 0x84, 0, 0 } } }));
+    ok &= add(encodeReply(buf, Op::CardInfo, 1, CardInfoReply{}));
+    ok &= add(encodeReply(buf, Op::Status, 1, StatusReply{ true, { { 4, 0, {} } }, false, true }));
+    ok &= add(encodePrompt(buf, 13,
+                           ConfirmCustodyPrompt{ "/usr/bin/bsecret-manager",
+                                                 true,
+                                                 { { CustodyChange::Kept, 2, "work" },
+                                                   { CustodyChange::Added, 5, {} },
+                                                   { CustodyChange::Removed, 4, {} } } }));
+    ok &= add(encodeAnswer(buf, kConfirmCustodyPrompt, 13, Consent::AllowOnce));
+    ok &= add(encodePrompt(buf, 14, RecoveryChoicePrompt{ true }));
+    ok &= add(encodeAnswer(buf, kRecoveryChoicePrompt, 14, UnlockAnswer{ false, {} }));
+    ok &= add(encodeAnswer(buf, kRecoveryChoicePrompt, 14,
+                           UnlockAnswer{ false, view("ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ") }));
+    // The card (handoff 10, stage 3): CardPin, CardGenerate and its point, CardSecret and its answer.
+    ok &= add(encodeRequest(buf, 1, CardPinRequest{ CardAction::UnblockPin }));
+    ok &= add(encodeReply(buf, Op::CardPin, 1, EmptyReply{}));
+    ok &= add(encodeError(buf, Op::CardPin, 1, { Errc::PinRefused, 4 }));
+    ok &= add(encodeRequest(buf, 1, CardGenerateRequest{ 0x84 }));
+    CardGenerateReply generated;
+    generated.point.fill(0x5a);
+    generated.point[0] = 0x04;
+    ok &= add(encodeReply(buf, Op::CardGenerate, 1, generated));
+    ok &= add(encodePrompt(
+            buf, 15, CardSecretPrompt{ "/usr/bin/bsecret-manager", CardAction::ChangePin, CardSecret::Pin, 5, 0, 0 }));
+    ok &= add(encodePrompt(buf, 16,
+                           CardSecretPrompt{ "/usr/bin/bsecret-manager", CardAction::Generate,
+                                             CardSecret::ManagementKey, -1, 0x84, 0x03 }));
+    ok &= add(encodeAnswer(buf, kCardSecretPrompt, 16,
+                           UnlockAnswer{ false, view("010203040506070801020304050607080102030405060708") }));
     for (size_t i = 0; i < seeds.size() && ok; ++i)
         ok = save(dir + "/seed-" + std::to_string(i), seeds[i]);
     return ok;
@@ -252,20 +323,29 @@ bool sshSeeds(const std::string &dir)
 }
 
 // The "< hex" lines of a transcript, framed as FuzzPiv.cpp reads them.
+// One seed per recorded session in the transcript's directory (tests/apdu/): its answers in order.
 bool pivSeed(const std::string &dir, const std::string &transcript)
 {
-    std::ifstream in(transcript);
-    Bytes out;
-    for (std::string line; std::getline(in, line);) {
-        if (!line.starts_with("< "))
+    bool any = false;
+    for (const auto &file : std::filesystem::directory_iterator(std::filesystem::path(transcript).parent_path())) {
+        if (file.path().extension() != ".txt")
             continue;
-        const std::string hex = line.substr(2);
-        out.push_back(static_cast<uint8_t>(hex.size() / 2 >> 8));
-        out.push_back(static_cast<uint8_t>(hex.size() / 2));
-        for (size_t i = 0; i + 1 < hex.size(); i += 2)
-            out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        std::ifstream in(file.path());
+        Bytes out;
+        for (std::string line; std::getline(in, line);) {
+            if (!line.starts_with("<"))
+                continue;
+            const std::string hex = line.size() > 2 ? line.substr(2) : std::string();
+            out.push_back(static_cast<uint8_t>(hex.size() / 2 >> 8));
+            out.push_back(static_cast<uint8_t>(hex.size() / 2));
+            for (size_t i = 0; i + 1 < hex.size(); i += 2)
+                out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        }
+        if (out.empty() || !save(dir + "/" + file.path().stem().string(), out))
+            return false;
+        any = true;
     }
-    return !out.empty() && save(dir + "/roundtrip", out);
+    return any;
 }
 
 } // namespace
