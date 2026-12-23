@@ -156,7 +156,9 @@ the rest of the broker's word.
 
 ## 3. Prompt channel — the socketpair on `bsecret-core`'s fd 3, from B.QS
 
-The core asks, B.QS draws the prompt and answers. PINs and consent answers travel only here.
+The core asks, B.QS draws the prompt and answers. PINs and consent answers travel only here. The desktop's end is
+the library `BSecret::Session` ([session.md](session.md)): it reads these messages and gives the desktop the prompts to
+draw, so “B.QS” in the table means B.QS with that library.
 
 | Type | Core → B.QS body | B.QS reply fields (after the status) |
 |---|---|---|
@@ -176,8 +178,9 @@ The core asks, B.QS draws the prompt and answers. PINs and consent answers trave
 | `0x020D` RecoveryChoice | again `u8` (0/1: the key typed last was not it) | as Unlock, with 0…64 bytes: cancelled, or 1 followed by `u8` length ‖ bytes — empty: a new key (the core then generates it and shows it with `ShowSecret`); else the recovery key retyped, which the core checks against the vault's recovery recipient (wrong: asked again) |
 
 B.QS draws `Ask` apart from B.Secret's own prompts: the requester and its starter above the program's
-text, and never the session's mark (handoff 05, A8). B.QS answers a prompt it cannot show with a non-zero status (e.g. `Policy`). The core receives the
-packets of this channel into its SecureArena, so the PIN never lands in ordinary memory.
+text, and never the session's mark (handoff 05, A8). A message the library cannot read, a newer core's prompt type for instance, is
+answered with a non-zero status (`Unsupported`, `Malformed`), whatever its type, so the core does not wait for ever.
+The core receives the packets of this channel into its SecureArena, so the PIN never lands in ordinary memory.
 
 `Launch` is a question, not a prompt: B.QS answers it at once from its records of what it started from
 system entries, and draws nothing. The core asks it only for a release that single sign-on could make (on,

@@ -127,6 +127,18 @@ add_test(NAME pinentry-bsecret-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-
          libsodium libcrypto libssl libpcsclite libtss2 libsystemd libQt)
 add_test(NAME bsecret-core-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret-core>
          libsystemd libQt)
+# BSecret::Session, the library itself (the shared object) with the codec as its core, scripts as its core, and the real
+# one. $ORIGIN: blade-test.sh runs a copy with the library beside it.
+add_executable(bsecret-test-session SessionTests.cpp)
+target_link_libraries(bsecret-test-session PRIVATE bsecret_session bsecret_prompt doctest::doctest)
+target_compile_definitions(bsecret-test-session PRIVATE BSECRET_TEST_CORE="$<TARGET_FILE:bsecret-core>"
+                                                        BSECRET_TEST_CLI="$<TARGET_FILE:bsecret>")
+set_target_properties(bsecret-test-session PROPERTIES BUILD_RPATH "$ORIGIN")
+add_dependencies(bsecret-test-session bsecret bsecret-core bsecretd)
+add_test(NAME bsecret-test-session COMMAND bsecret-test-session)
+# Qt Core and nothing more of Qt, and nothing that holds or handles a key.
+add_test(NAME bsecret-session-needed COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/check-needed.sh $<TARGET_FILE:bsecret_session>
+         libQt6Gui libQt6Widgets libQt6DBus libsodium libcrypto libssl libpcsclite libtss2 libsystemd)
 if(BSECRET_WITH_MANAGER)
     # The manager's window against a fake broker, offscreen; renders for review land in this build directory.
     add_executable(bsecret-test-manager ManagerTests.cpp)

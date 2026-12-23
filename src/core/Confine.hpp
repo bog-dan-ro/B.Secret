@@ -5,8 +5,9 @@
 // that user); non-dumpable; no_new_privs; a Landlock ruleset that leaves the vault directory, the
 // libraries (read only, so no exec), pcscd, the TPM and the log socket, and nothing of the network,
 // other processes' signals or abstract sockets; MDWE (not on sparc64, where it breaks every later
-// dlopen); a seccomp filter on x86_64. What the kernel lacks or the system refuses is reported, not
-// fatal; a measure the kernel offers that cannot be applied is an error (the core then exits).
+// dlopen); a seccomp filter on x86_64 and sparc64. What the kernel lacks or the system refuses is
+// reported, not fatal; a measure the kernel offers that cannot be applied is an error (the core then
+// exits).
 #pragma once
 
 #include "base/Error.hpp"

@@ -141,8 +141,8 @@ if(BSECRET_WITH_MANAGER)
     install(TARGETS bsecret-manager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
-# BSecret::Prompt, installed for B.QS (decision 6): the prompt channel's codec and the little of base it
-# needs, LGPL-3.0-or-later (R2). Usable from this build tree too (BSecret_DIR=<build>).
+# BSecret::Prompt: the prompt channel's codec and the little of base it needs, LGPL-3.0-or-later (R2). A desktop uses
+# BSecret::Session below; this one is for its tests, which play the core.
 add_library(bsecret_prompt STATIC
     base/Bytes.cpp base/Bytes.hpp
     base/Error.cpp base/Error.hpp
@@ -152,6 +152,28 @@ target_include_directories(bsecret_prompt PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRE
                                                  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bsecret>)
 target_compile_features(bsecret_prompt PUBLIC cxx_std_23)
 set_target_properties(bsecret_prompt PROPERTIES EXPORT_NAME Prompt)
+
+# BSecret::Session (docs/session.md): what a desktop needs to run B.Secret, LGPL-3.0-or-later, Qt Core only — the core's
+# supervisor and prompt channel, the prompts as models, the session's mark. A shared object, so that a new prompt type
+# reaches an installed desktop with the core that asks it. SOVERSION: bump it when Prompt, Answer, Refusal, Mark or
+# Channel changes for its users; a new prompt type does not.
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core)
+add_library(bsecret_session SHARED
+    session/Channel.cpp session/Channel.hpp
+    session/Export.hpp
+    session/Mark.cpp session/Mark.hpp
+    session/Prompt.cpp session/Prompt.hpp
+    session/Texts.cpp session/Texts.hpp)
+target_include_directories(bsecret_session PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+                                                  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bsecret>)
+target_compile_features(bsecret_session PUBLIC cxx_std_23)
+target_compile_definitions(bsecret_session PRIVATE BSECRET_SESSION_BUILD)
+target_link_libraries(bsecret_session PUBLIC Qt6::Core PRIVATE bsecret_prompt)
+set_target_properties(bsecret_session PROPERTIES AUTOMOC ON EXPORT_NAME Session OUTPUT_NAME bsecret-session
+                                                 VERSION ${PROJECT_VERSION} SOVERSION 1)
+install(TARGETS bsecret_session EXPORT BSecretTargets LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES session/Channel.hpp session/Export.hpp session/Mark.hpp session/Prompt.hpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/session)
 install(TARGETS bsecret_prompt EXPORT BSecretTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES base/Bytes.hpp base/Error.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/base)
 install(FILES proto/Prompt.hpp proto/Wire.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bsecret/proto)

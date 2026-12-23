@@ -19,7 +19,8 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__sparc__) && defined(__arch64__))
+#  define BSECRET_SECCOMP_FILTER
 #  include <cstddef>
 #  include <linux/audit.h>
 #  include <linux/filter.h>
@@ -221,22 +222,24 @@ Result<void> landlock(const Policy &policy, Confinement &out)
     return {};
 }
 
-#if defined(__x86_64__)
-// Kills any other architecture (x32 too); socket() only for AF_UNIX; no new namespaces; no io_uring,
-// whose operations would bypass this filter. clone3 cannot be inspected: ENOSYS, glibc falls back to
-// clone. false: the kernel has no filter mode.
+#ifdef BSECRET_SECCOMP_FILTER
+// Kills any other ABI; socket() only for AF_UNIX; no new namespaces; no io_uring, whose operations would
+// bypass this filter. clone3 cannot be inspected: ENOSYS, glibc falls back to clone. false: the kernel has
+// no filter mode.
 Result<bool> installFilter()
 {
     constexpr uint32_t kNewNamespaces =
             CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
-    constexpr uint32_t kX32 = 0x40000000;
-    enum : uint8_t { kAllow = 16, kKill, kEperm, kEnosys, kEafnosupport };
     const auto load = [](uint32_t offset) { return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offset); };
     const auto jump = [](uint16_t op, uint32_t k, uint8_t at, uint8_t yes, uint8_t no) {
         return sock_filter{ static_cast<uint16_t>(BPF_JMP | op | BPF_K), static_cast<uint8_t>(yes - at - 1),
                             static_cast<uint8_t>(no - at - 1), k };
     };
     const auto ret = [](uint32_t k) { return sock_filter BPF_STMT(BPF_RET | BPF_K, k); };
+#  if defined(__x86_64__)
+    // x32 calls are 64-bit calls with this bit set.
+    constexpr uint32_t kX32 = 0x40000000;
+    enum : uint8_t { kAllow = 16, kKill, kEperm, kEnosys, kEafnosupport };
     const sock_filter program[] = {
         /*  0 */ load(offsetof(seccomp_data, arch)),
         /*  1 */ jump(BPF_JEQ, AUDIT_ARCH_X86_64, 1, 2, kKill),
@@ -260,6 +263,40 @@ Result<bool> installFilter()
         /* 19 */ ret(SECCOMP_RET_ERRNO | ENOSYS),
         /* 20 */ ret(SECCOMP_RET_ERRNO | EAFNOSUPPORT),
     };
+#  else
+    // sparc64: the 32-bit ABI ("ta 0x10", from any task) is another architecture. Arguments are 64-bit
+    // and big-endian: the low word, all the kernel reads of an int or of clone's flags, is at +4.
+    // socketcall's arguments are behind a pointer: socketcall(SYS_SOCKET) gets ENOSYS (glibc calls
+    // socket() directly, and only bind and listen through socketcall).
+    constexpr uint32_t kLow = 4;
+    constexpr uint32_t kSysSocket = 1; // SYS_SOCKET, linux/net.h
+    enum : uint8_t { kAllow = 18, kKill, kEperm, kEnosys, kEafnosupport };
+    const sock_filter program[] = {
+        /*  0 */ load(offsetof(seccomp_data, arch)),
+        /*  1 */ jump(BPF_JEQ, AUDIT_ARCH_SPARC64, 1, 2, kKill),
+        /*  2 */ load(offsetof(seccomp_data, nr)),
+        /*  3 */ jump(BPF_JEQ, __NR_socket, 3, 4, 6),
+        /*  4 */ load(offsetof(seccomp_data, args[0]) + kLow),
+        /*  5 */ jump(BPF_JEQ, AF_UNIX, 5, kAllow, kEafnosupport),
+        /*  6 */ jump(BPF_JEQ, __NR_socketcall, 6, 7, 9),
+        /*  7 */ load(offsetof(seccomp_data, args[0]) + kLow),
+        /*  8 */ jump(BPF_JEQ, kSysSocket, 8, kEnosys, kAllow),
+        /*  9 */ jump(BPF_JEQ, __NR_clone, 9, 10, 12),
+        /* 10 */ load(offsetof(seccomp_data, args[0]) + kLow),
+        /* 11 */ jump(BPF_JSET, kNewNamespaces, 11, kEperm, kAllow),
+        /* 12 */ jump(BPF_JEQ, __NR_unshare, 12, kEperm, 13),
+        /* 13 */ jump(BPF_JEQ, __NR_setns, 13, kEperm, 14),
+        /* 14 */ jump(BPF_JEQ, __NR_clone3, 14, kEnosys, 15),
+        /* 15 */ jump(BPF_JEQ, __NR_io_uring_setup, 15, kEnosys, 16),
+        /* 16 */ jump(BPF_JEQ, __NR_io_uring_enter, 16, kEnosys, 17),
+        /* 17 */ jump(BPF_JEQ, __NR_io_uring_register, 17, kEnosys, kAllow),
+        /* 18 */ ret(SECCOMP_RET_ALLOW),
+        /* 19 */ ret(SECCOMP_RET_KILL_PROCESS),
+        /* 20 */ ret(SECCOMP_RET_ERRNO | EPERM),
+        /* 21 */ ret(SECCOMP_RET_ERRNO | ENOSYS),
+        /* 22 */ ret(SECCOMP_RET_ERRNO | EAFNOSUPPORT),
+    };
+#  endif
     static_assert(sizeof program / sizeof program[0] == kEafnosupport + 1);
     const sock_fprog prog{ static_cast<unsigned short>(sizeof program / sizeof program[0]),
                            const_cast<sock_filter *>(program) };
@@ -293,7 +330,7 @@ Result<Confinement> confine(const Policy &policy)
         return std::unexpected(mdwe.error());
     (*mdwe ? out.applied : out.missing).push_back("mdwe");
 #endif
-#if defined(__x86_64__)
+#ifdef BSECRET_SECCOMP_FILTER
     auto filter = installFilter();
     if (!filter)
         return std::unexpected(filter.error());

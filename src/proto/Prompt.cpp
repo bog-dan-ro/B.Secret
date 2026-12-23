@@ -384,7 +384,8 @@ Result<ByteView> encodeAnswer(std::span<uint8_t> out, uint16_t promptType, uint3
 
 Result<ByteView> encodeAnswerError(std::span<uint8_t> out, uint16_t promptType, uint32_t id, Error error)
 {
-    if (!answerable(promptType))
+    // Not only the types known here: a newer core's prompt has to be refused too.
+    if (promptType == kStateNote || (promptType & kReplyBit))
         return fail(Errc::Malformed);
     SpanWriter w(out);
     wire::writeHeader(w, promptType | kReplyBit, id);

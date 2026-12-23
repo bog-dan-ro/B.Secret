@@ -503,6 +503,8 @@ TEST_CASE("Prompt channel: prompts and answers round trip; bounds")
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, view(longPin) }));
     CHECK_FALSE(encodeAnswer(buffer(), kUnlockPrompt, 3, UnlockAnswer{ false, {} }));
     CHECK_FALSE(encodeAnswerError(buffer(), kStateNote, 1, { Errc::Policy })); // a note has no answer
+    CHECK_FALSE(encodeAnswerError(buffer(), kConsentPrompt | kReplyBit, 1, { Errc::Policy })); // nor has an answer
+    CHECK(encodeAnswerError(buffer(), 0x02FF, 1, { Errc::Unsupported })); // a prompt of a newer core
     CHECK_FALSE(encodeAnswer(buffer(), kConsentPrompt, 4, static_cast<Consent>(4)));
     CHECK_FALSE(
             encodeAnswer(buffer(), kConfirmEnrolPrompt, 4, Consent::AllowAlways)); // "always" is the Consent prompt's
