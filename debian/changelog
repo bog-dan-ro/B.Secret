@@ -1,3 +1,15 @@
+bsecret (0.4.0-1) unstable; urgency=medium
+
+  * New upstream release: BSecret::Session, a shared library with what a
+    desktop needs to run B.Secret. A new prompt reaches an installed B.QS
+    with it; B.QS 0.2.21 still works, the prompt protocol did not change.
+  * bsecret-core's seccomp filter works on sparc64 too, on kernels that have
+    seccomp there.
+  * New package libbsecret-session1; bsecret depends on the same version.
+  * bsecret-dev depends on it and on qt6-base-dev.
+
+ -- BogDan Vatra <bogdan@kde.org>  Wed, 23 Dec 2026 13:50:23 +0200
+
 bsecret (0.3.0-1) unstable; urgency=medium
 
   * New upstream release: bsecret-manager, the graphical manager. It shows

@@ -14,10 +14,11 @@ Files: src/base/Bytes.cpp
        src/proto/Prompt.hpp
        src/proto/Wire.cpp
        src/proto/Wire.hpp
+       src/session/*
        cmake/BSecretConfig.cmake.in
 Copyright: 2026 BogDan Vatra <bogdan@kde.org>
 License: LGPL-3.0+
-Comment: BSecret::Prompt, installed by bsecret-dev.
+Comment: BSecret::Session and BSecret::Prompt, installed by libbsecret-session1 and bsecret-dev.
 
 Files: .clang-format
 Copyright: 2016 Olivier Goffart <ogoffart@woboq.com>

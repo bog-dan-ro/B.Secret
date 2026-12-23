@@ -21,12 +21,16 @@ Homepage: https://bog-dan.go.ro/
 
 Package: bsecret
 Architecture: linux-any
-Depends: ${shlibs:Depends}, ${misc:Depends}
+# The session library knows every prompt of the core it was built with, so they
+# go together; a desktop needs no rebuild for a new one.
+Depends: ${shlibs:Depends}, ${misc:Depends},
+         libbsecret-session1 (= ${binary:Version})
 Recommends: pcscd,
             bsecret-manager
 Enhances: bqs
-# bqs links B.Secret's prompt codec in statically; 0.3.0 added prompts to the
-# protocol (docs/protocols.md §3) that an older bqs cannot draw.
+# Before 0.2.22 bqs linked B.Secret's prompt codec in statically; 0.3.0 added
+# prompts to the protocol (docs/protocols.md §3) that a bqs older than this
+# cannot draw.
 Breaks: bqs (<< 0.2.21~)
 Description: hardened secret manager for the B.QS desktop
  B.Secret keeps passwords and keys for the B.QS desktop. Each secret belongs
@@ -61,15 +65,32 @@ Description: hardened secret manager for the B.QS desktop - graphical manager
  agrees in a prompt that B.QS draws itself. It holds no key and does no
  cryptography; that stays in bsecret-core.
 
+Package: libbsecret-session1
+Architecture: linux-any
+Multi-Arch: same
+Section: libs
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: hardened secret manager for the B.QS desktop - session library
+ B.Secret keeps passwords and keys for the B.QS desktop. This is what a
+ desktop needs to run it, BSecret::Session: it starts bsecret-core, reads the
+ prompts that asks for, tells the desktop what to draw and which answers there
+ are, and sends back the one the user gave.
+ .
+ It is installed with the core that asks the prompts, so the desktop draws a
+ new one without being rebuilt.
+
 Package: bsecret-dev
 Architecture: linux-any
 Multi-Arch: same
 Section: libdevel
-Depends: ${misc:Depends}
+Depends: ${misc:Depends},
+         libbsecret-session1 (= ${binary:Version}),
+         qt6-base-dev (>= 6.8)
 Suggests: bsecret
 Description: hardened secret manager for the B.QS desktop - compositor side
  The CMake package BSecret for a compositor that draws B.Secret's prompts:
- the static library BSecret::Prompt (LGPL-3.0+), the codec of the channel on
- which bsecret-core asks for them, with its headers, and the paths of the
- installed bsecret-core, bsecret client and session bus configuration.
- B.QS builds against it.
+ the library BSecret::Session, which runs bsecret-core and says what to draw;
+ the static library BSecret::Prompt, the codec of the channel on which the
+ core asks, for the compositor's tests; their headers (both LGPL-3.0+); and
+ the paths of the installed bsecret-core, bsecret client and session bus
+ configuration. B.QS builds against it.
