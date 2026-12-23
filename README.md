@@ -10,7 +10,7 @@ agent protocol, signing with the card's PIV AUTH key after a prompt that names t
 applications menu gets the secrets the user allowed it "always" without a prompt, if nothing tampers with it
 ([docs/sso.md](docs/sso.md)). `bsecret-manager` ("B.Secret" in the applications menu) shows every program's entries
 and edits them, once B.QS has asked the user ([docs/manager.md](docs/manager.md)). The core
-confines itself (namespaces, Landlock, MDWE, seccomp on x86_64), both programs write an audit log to the
+confines itself (namespaces, Landlock, MDWE, seccomp on x86_64 and sparc64), both programs write an audit log to the
 user's journal ([docs/hardening.md](docs/hardening.md)).
 
 ## Build

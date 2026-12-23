@@ -148,6 +148,12 @@ bool contains(const std::vector<std::string> &words, const std::string &word)
     return std::ranges::find(words, word) != words.end();
 }
 
+// Whether confine() installs its seccomp filter here: x86_64, and sparc64 kernels with filter mode.
+bool filtered(const core::Policy &policy)
+{
+    return confined(policy, [](const core::Confinement &c) { return contains(c.applied, "seccomp") ? 0 : 1; }) == 0;
+}
+
 int inetSocket(int type, int protocol, uint16_t port)
 {
     const Fd fd(socket(AF_INET, type | SOCK_CLOEXEC, protocol));
@@ -193,7 +199,14 @@ TEST_CASE("The core's confinement applies every measure this machine has")
                    })
           == 0);
 #if defined(__x86_64__)
-    CHECK(confined(r.policy(), [](const core::Confinement &c) { return contains(c.applied, "seccomp") ? 0 : 1; }) == 0);
+    CHECK(filtered(r.policy()));
+#elif defined(__sparc__)
+    // Filter mode needs a kernel with the sparc64 port: applied, or reported missing.
+    CHECK(confined(r.policy(),
+                   [](const core::Confinement &c) {
+                       return contains(c.applied, "seccomp") != contains(c.missing, "seccomp") ? 0 : 1;
+                   })
+          == 0);
 #endif
 #if !defined(__sparc__)
     CHECK(confined(r.policy(), [](const core::Confinement &c) { return contains(c.applied, "mdwe") ? 0 : 1; }) == 0);
@@ -298,12 +311,10 @@ TEST_CASE("Confined, the core can neither signal nor trace another process")
 TEST_CASE("Confined, the core creates no namespace")
 {
     const Root r;
-#if !defined(__x86_64__)
-    if (landlockAbi() < 12) {
+    if (!filtered(r.policy()) && landlockAbi() < 12) {
         MESSAGE("neither the seccomp filter nor Landlock ABI 12 here: nested namespaces not refused");
         return;
     }
-#endif
     CHECK(confined(r.policy(), [] { return result(unshare(CLONE_NEWUSER) == 0); }) == EPERM);
 }
 
@@ -340,13 +351,91 @@ TEST_CASE("Confined, the core cannot make writable memory executable (MDWE)")
 }
 #endif
 
-#if defined(__x86_64__)
-TEST_CASE("Confined, the core opens no socket but AF_UNIX and has no io_uring (seccomp, x86_64)")
+#if defined(__x86_64__) || (defined(__sparc__) && defined(__arch64__))
+TEST_CASE("Confined, the core opens no socket but AF_UNIX and has no io_uring (seccomp)")
 {
     const Root r;
+    if (!filtered(r.policy())) {
+        MESSAGE("no seccomp filter mode in this kernel");
+        return;
+    }
+    CHECK(confined(r.policy(), [] { return result(Fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)).get() >= 0); })
+          == 0);
     CHECK(confined(r.policy(), [] { return result(socket(AF_INET6, SOCK_STREAM, 0) >= 0); }) == EAFNOSUPPORT);
     CHECK(confined(r.policy(), [] { return result(socket(AF_NETLINK, SOCK_RAW, 0) >= 0); }) == EAFNOSUPPORT);
     CHECK(confined(r.policy(), [] { return result(syscall(__NR_io_uring_setup, 1, nullptr) >= 0); }) == ENOSYS);
+}
+
+TEST_CASE("Confined, the core cannot clone into a namespace, join one or use clone3, but can fork (seccomp)")
+{
+    const Root r;
+    if (!filtered(r.policy())) {
+        MESSAGE("no seccomp filter mode in this kernel");
+        return;
+    }
+    // If clone were let through, parent and child would both return 99.
+    CHECK(confined(r.policy(),
+                   [] {
+                       const long pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+                       return pid == -1 ? errno : 99;
+                   })
+          == EPERM);
+    CHECK(confined(r.policy(), [] { return result(setns(0, CLONE_NEWNET) == 0); }) == EPERM);
+    CHECK(confined(r.policy(), [] { return result(syscall(__NR_clone3, nullptr, 0) >= 0); }) == ENOSYS);
+    CHECK(confined(r.policy(),
+                   [] {
+                       const pid_t pid = fork();
+                       if (pid == 0)
+                           _exit(0);
+                       int status = 0;
+                       return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+                   })
+          == 0);
+}
+#endif
+
+#if defined(__sparc__) && defined(__arch64__)
+TEST_CASE("Confined, the core cannot open a socket through socketcall, but binds and listens (seccomp, sparc64)")
+{
+    const Root r;
+    if (!filtered(r.policy())) {
+        MESSAGE("no seccomp filter mode in this kernel");
+        return;
+    }
+    CHECK(confined(r.policy(),
+                   [] {
+                       unsigned long args[] = { AF_UNIX, SOCK_STREAM, 0 };
+                       return result(syscall(__NR_socketcall, 1 /* SYS_SOCKET */, args) >= 0);
+                   })
+          == ENOSYS);
+    // glibc's bind and listen go through socketcall.
+    CHECK(confined(r.policy(),
+                   [] {
+                       const Fd fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+                       const sa_family_t autobind = AF_UNIX;
+                       return result(
+                               fd && bind(fd.get(), reinterpret_cast<const sockaddr *>(&autobind), sizeof autobind) == 0
+                               && listen(fd.get(), 1) == 0);
+                   })
+          == 0);
+}
+
+TEST_CASE("Confined, the core is killed by a 32-bit syscall (seccomp, sparc64)")
+{
+    const Root r;
+    if (!filtered(r.policy())) {
+        MESSAGE("no seccomp filter mode in this kernel");
+        return;
+    }
+    // getpid through the 32-bit syscall trap, which any task may use.
+    CHECK(confined(r.policy(),
+                   [] {
+                       register long g1 asm("g1") = __NR_getpid;
+                       register long o0 asm("o0") = 0;
+                       asm volatile("ta 0x10" : "+r"(o0) : "r"(g1) : "cc", "memory");
+                       return 0;
+                   })
+          == 1000 + SIGSYS);
 }
 #endif
 

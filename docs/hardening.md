@@ -26,7 +26,7 @@ foothold: a malicious smartcard or TPM answer (the core parses both), and later 
 | MDWE (`PR_SET_MDWE`) | yes; **not on sparc64** | yes |
 | own user, network and IPC namespaces, no capabilities | yes | no |
 | Landlock | yes | **no** |
-| seccomp | x86_64 | no |
+| seccomp | x86_64, sparc64 (a kernel with filter mode) | no |
 | working directory | `/` | `/` |
 | applied | after the vault lock and the broker's spawn, before the first request | after its socket and bus connection, before the first event |
 
@@ -72,10 +72,15 @@ In this order:
    holding the PLT is writable and executable in every object (the SPARC PLT is patched code), so MDWE
    makes every later dlopen fail ("failed to map segment") — pcsclite loads its real library at the first
    card use, so the card would be gone. Every dynamically linked sparc64 process has such pages anyway.
-5. **seccomp, x86_64 only** (the sparc64 kernel has no filter mode): any other architecture or x32 kills
-   the process; `socket()` other than `AF_UNIX` fails with `EAFNOSUPPORT`; `unshare`, `setns` and `clone`
-   with a namespace flag with `EPERM`; `clone3` (whose flags a filter cannot read) and `io_uring` (whose
-   operations bypass seccomp) with `ENOSYS`.
+5. **seccomp**, on x86_64 and on sparc64 (where only the Sun Blade's kernel has filter mode, since
+   `7.3.10-1+sparc64.2`): any other architecture kills the process — x32 on x86_64, the 32-bit ABI on
+   sparc64, which any task can reach with `ta 0x10`; `socket()` other than `AF_UNIX` fails with
+   `EAFNOSUPPORT`; `unshare`, `setns` and `clone` with a namespace flag with `EPERM`; `clone3` (whose
+   flags a filter cannot read) and `io_uring` (whose operations bypass seccomp) with `ENOSYS`. On sparc64
+   also `socketcall(SYS_SOCKET, …)` with `ENOSYS`, as the family is behind a pointer the filter cannot
+   read; glibc calls `socket()` directly and uses `socketcall` only for `bind` and `listen`, which stay
+   allowed. sparc64 arguments are big-endian 64-bit words: the filter reads the low half, which is all
+   the kernel reads of a socket family or of `clone`'s flags.
 
 What the kernel lacks or the system refuses is logged and the core runs without it; anything else that
 fails makes it exit with 1, which B.QS treats as final, so a broken policy shows as "no secrets" instead of
@@ -85,7 +90,7 @@ a half-confined core:
 |---|---|
 | no Landlock, or an ABI without some right (unix sockets < 9, UDP < 10, scopes < 6, permissions < 12) | the rest applies; the `start` line names what is missing |
 | user namespaces refused (sysctl, AppArmor, the namespace limit) | no namespaces; logged |
-| no seccomp filter mode, not x86_64; no MDWE (before 6.3), sparc64 | logged |
+| no seccomp filter mode (a sparc64 kernel without the port), neither x86_64 nor sparc64; no MDWE (before 6.3), sparc64 | logged |
 | a rule on an existing path, `restrict_self`, a map write after `unshare` succeeded, `capset`, a filter the kernel supports | exit 1 |
 
 The core is dumpable from its exec until `main`'s first line and again for the three map writes. Where
