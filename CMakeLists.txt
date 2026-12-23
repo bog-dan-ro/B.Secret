@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.31)
 
-project(BSecret VERSION 0.3.0 DESCRIPTION "Hardened secret manager for B.QS" LANGUAGES CXX)
+project(BSecret VERSION 0.4.0 DESCRIPTION "Hardened secret manager for B.QS" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
